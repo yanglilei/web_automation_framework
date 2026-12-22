@@ -22,6 +22,7 @@ from PyQt5.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QL
 from openpyxl.reader.excel import load_workbook
 
 from src.frame.common.constants import Constants
+from src.frame.common.exceptions import BusinessException
 from src.frame.common.sys_config import SysConfig
 from src.frame.common.ui import ShadowButton
 from src.frame.dao.async_db_task_scheduler import AsyncTaskScheduler
@@ -138,6 +139,7 @@ class EditableField:
     visible: bool = True
     # 只读
     readonly: bool = False
+    value_getter: Optional[Callable[[], Any]] = None  # 自定义组件的取值方式
 
     def __post_init__(self):
         if self.select_options is None:
@@ -413,6 +415,9 @@ class BaseTableWidget(QWidget):
     # 清空所有数据成功信号（异步操作数据时使用）
     clear_all_finished = pyqtSignal(bool, str, object)
 
+    batch_delete_label = "批量删除"
+    batch_delete_prompt = "确定要删除选中的{count}条记录吗？"
+
     def __init__(self, is_support_import=False, is_need_search=False, is_support_add=True, is_support_clear_all=False,
                  is_support_export=False, is_support_open_context_menu=True):
         super().__init__()
@@ -443,7 +448,16 @@ class BaseTableWidget(QWidget):
         self.page_num = 1  # 页码
         self.page_size = 10  # 每页条数
         self.total_pages = 0  # 总页数
-        self.selected_rows = set()  # 选中的行ID
+        # selected_rows 保留当前页的行号，兼容已有子类逻辑。
+        # selected_keys 保存跨页选择的稳定主键。
+        self.selected_rows = set()
+        self.selected_keys = set()
+        self.selected_records = {}
+        self.current_page_records = []
+        self._table_headers = []
+        self._table_request_seq = 0
+        self._pending_delete_ids = []
+        self.lbl_selected = None
         self.field_map: Optional[Dict[str, str]] = None  # 字段映射，key-表头名称；value-数据库的字段名称
         self.edit_dialog: Optional[QDialog] = None  # 编辑对话框
         self.add_one_dialog: Optional[QDialog] = None  # 新增以条记录的对话框
@@ -452,9 +466,8 @@ class BaseTableWidget(QWidget):
         self.main_layout = QVBoxLayout()  # 主布局
         self.table = QTableWidget()  # 表格控件
         ###### 异步加载数据 ######
-        self.current_page_rows = set()  # 新增：记录当前页行号
+        self.current_page_rows = set()
         self.async_task_scheduler = AsyncTaskScheduler()  # 异步DB任务调度器
-        self.first_load_data()  # 第一次加载数据
 
         ###### 初始化UI ######
         self.init_ui()  # 初始化UI
@@ -464,6 +477,9 @@ class BaseTableWidget(QWidget):
         self.add_one_finished.connect(self.on_add_one_result)
         self.delete_finished.connect(self.on_delete_result)
         self.clear_all_finished.connect(self.on_delete_result)
+
+        # UI 控件和信号准备完成后再发起首次查询。
+        self.first_load_data()
 
     def first_load_data(self):
         self.async_get_data(self.first_load_success, True)  # 异步刷新表格数据
@@ -588,7 +604,13 @@ class BaseTableWidget(QWidget):
         data = {}
         for field_name, field in self.add_fields.items():
             widget = field.widget
-            if isinstance(widget, QComboBox):
+            if field.value_getter:
+                try:
+                    data[field_name] = field.value_getter()
+                except BusinessException as exc:
+                    QMessageBox.warning(self, "验证错误", str(exc))
+                    return
+            elif isinstance(widget, QComboBox):
                 if not field.related_field:
                     data[field_name] = widget.currentData()
                 else:
@@ -677,7 +699,9 @@ class BaseTableWidget(QWidget):
             # 1. 处理NaN值
             df = df.replace({np.nan: None})  # 将NaN统一转为Python的None
             # 转换列名为字段名
-            column_mapping = {h.show_name: h.field_name for h in self.get_headers()[1:]}
+            # get_headers() 已经不包含复选框列，不能再跳过第一列业务字段。
+            visible_headers = [h for h in self.get_headers() if h.is_column_visible]
+            column_mapping = {h.show_name: h.field_name for h in visible_headers}
             df.rename(columns=column_mapping, inplace=True)
 
             # 验证数据
@@ -867,11 +891,7 @@ class BaseTableWidget(QWidget):
     def select_all_current_page(self):
         """全选当前页"""
         for row in self.current_page_rows:
-            if row not in self.selected_rows:
-                checkbox = self.table.cellWidget(row, 0)
-                self.get_children(checkbox.layout(), QCheckBox)[0].setChecked(True)
-                # checkbox.setChecked(True)
-                self.selected_rows.add(row)
+            self._set_row_selected(row, True)
 
     def get_children(self, layout, widget_type):
         # 获取子控件数量
@@ -890,77 +910,112 @@ class BaseTableWidget(QWidget):
     def invert_selection_current_page(self):
         """反选当前页"""
         for row in self.current_page_rows:
-            checkbox = self.get_children(self.table.cellWidget(row, 0).layout(), QCheckBox)[0]
-            new_state = not checkbox.isChecked()
-            checkbox.setChecked(new_state)
-            if new_state:
-                self.selected_rows.add(row)
-            else:
-                self.selected_rows.discard(row)
+            self._set_row_selected(row, row not in self.selected_rows)
+
+    def _set_row_selected(self, row: int, selected: bool):
+        """更新当前页行的界面状态和跨页选择状态。"""
+        if row < 0 or row >= len(self.current_page_records):
+            return
+
+        record = self.current_page_records[row]
+        row_key = self.get_row_key(record)
+        if row_key is None:
+            return
+
+        cell_widget = self.table.cellWidget(row, 0)
+        checkbox = self.get_children(cell_widget.layout(), QCheckBox)[0] if cell_widget else None
+        if checkbox:
+            checkbox.blockSignals(True)
+            checkbox.setChecked(selected)
+            checkbox.blockSignals(False)
+
+        if selected:
+            self.selected_rows.add(row)
+            self.selected_keys.add(row_key)
+            self.selected_records[row_key] = record
+        else:
+            self.selected_rows.discard(row)
+            self.selected_keys.discard(row_key)
+            self.selected_records.pop(row_key, None)
+        self._update_selection_label()
 
     def update_selection(self, state: int, row: int):
-        """更新选中状态时验证是否在当前页"""
-        if row in self.current_page_rows:
-            if state == Qt.Checked:
-                self.selected_rows.add(row)
-            else:
-                self.selected_rows.discard(row)
+        """根据记录主键更新选择状态。"""
+        self._set_row_selected(row, state == Qt.Checked)
 
-    def create_toolbar_layout(self):
+    def create_toolbar_layout(self, *, separate_actions=False):
         """创建批量操作按钮组"""
         batch_layout = QHBoxLayout()
 
         # 全选/反选按钮
-        btn_select_all = QPushButton("全选")
+        btn_select_all = QPushButton("全选本页")
         btn_select_all.clicked.connect(self.select_all_current_page)
-        btn_invert_select = QPushButton("反选")
+        btn_invert_select = QPushButton("反选本页")
         btn_invert_select.clicked.connect(self.invert_selection_current_page)
-        btn_select_all.setStyleSheet("""
-            QPushButton {
-                min-width: 80px;
-                padding: 5px;
-                background: #f0f0f0;
-            }
-        """)
-
-        btn_invert_select.setStyleSheet("""
-            QPushButton {
-                min-width: 80px;
-                padding: 5px;
-                background: #f8f8f8;
-            }
-        """)
+        btn_clear_selection = QPushButton("清空选择")
+        btn_clear_selection.clicked.connect(self.clear_selection)
+        self.lbl_selected = QLabel("已选 0 条")
+        self.lbl_selected.setToolTip("选中数量包含其他页面")
         batch_layout.addWidget(btn_select_all)
         batch_layout.addWidget(btn_invert_select)
+        batch_layout.addWidget(btn_clear_selection)
+        batch_layout.addWidget(self.lbl_selected)
         batch_layout.addStretch()
 
-        """初始化操作工具栏"""
-        # toolbar = QHBoxLayout()
+        actions = QHBoxLayout() if separate_actions else batch_layout
 
         # 新增按钮
         btn_add = QPushButton("新增记录")
         btn_add.clicked.connect(self.show_add_dialog)
         if self.is_support_add:
-            batch_layout.addWidget(btn_add)
+            actions.addWidget(btn_add)
 
         btn_export = QPushButton("Excel导出")
         btn_export.clicked.connect(self.export_to_excel)
         if self.is_support_export:
-            batch_layout.addWidget(btn_export)
+            actions.addWidget(btn_export)
 
         # 批量操作按钮
-        btn_batch_delete = QPushButton("批量删除")
-        btn_batch_delete.clicked.connect(self.batch_delete)
-        batch_layout.addWidget(btn_batch_delete)
+        if self.batch_delete_label:
+            btn_batch_delete = QPushButton(self.batch_delete_label)
+            btn_batch_delete.setProperty("role", "danger")
+            btn_batch_delete.clicked.connect(self.batch_delete)
+            actions.addWidget(btn_batch_delete)
         if self.is_support_clear_all:
             # 清空所有
             btn_clear_all = ShadowButton("清空所有")
             btn_clear_all.clicked.connect(self.clear_all)
-            batch_layout.addWidget(btn_clear_all)
+            actions.addWidget(btn_clear_all)
 
         for widget in self.add_widget_to_toolbar():
-            batch_layout.addWidget(widget)
+            actions.addWidget(widget)
+        if separate_actions:
+            actions.addStretch()
+            toolbar = QVBoxLayout()
+            toolbar.addLayout(batch_layout)
+            toolbar.addLayout(actions)
+            return toolbar
         return batch_layout
+
+    def clear_selection(self):
+        """清空所有页面的选择状态。"""
+        self.selected_rows.clear()
+        self.selected_keys.clear()
+        self.selected_records.clear()
+        for row in self.current_page_rows:
+            cell_widget = self.table.cellWidget(row, 0)
+            if not cell_widget:
+                continue
+            checkbox_list = self.get_children(cell_widget.layout(), QCheckBox)
+            if checkbox_list:
+                checkbox_list[0].blockSignals(True)
+                checkbox_list[0].setChecked(False)
+                checkbox_list[0].blockSignals(False)
+        self._update_selection_label()
+
+    def _update_selection_label(self):
+        if self.lbl_selected:
+            self.lbl_selected.setText(f"已选 {len(self.selected_keys)} 条")
 
     def add_widget_to_toolbar(self) -> List[QWidget]:
         """
@@ -1063,8 +1118,10 @@ class BaseTableWidget(QWidget):
     def init_table_headers(self):
         """初始化表头"""
         headers = [TableHeader('选择', '_checkbox')] + self.get_headers()
+        self._table_headers = headers
         self.table.setColumnCount(len(headers))
         self.table.setHorizontalHeaderLabels([h.show_name for h in headers])
+        # 保留旧属性供子类使用。表格内部按列索引读取字段，避免重名表头互相覆盖。
         self.field_map = {h.show_name: h.field_name for h in headers}
 
         # 排除隐藏的表头
@@ -1073,12 +1130,18 @@ class BaseTableWidget(QWidget):
                 self.table.setColumnHidden(idx, True)
 
     def async_get_data(self, finished_callback: Callable, is_first_load_data=False):
-        # self.async_task_scheduler.submit_task(
-        #     self.get_records, {} if is_first_load_data else self.build_query_condition(), self.page_num, self.page_size,
-        #     finished_callback=finished_callback)
+        self._table_request_seq += 1
+        request_seq = self._table_request_seq
+
+        def handle_result(status: bool, msg: str, payloads: object):
+            # 快速翻页或连续查询时，旧请求返回的数据不能覆盖最新页面。
+            if request_seq != self._table_request_seq:
+                return
+            finished_callback(status, msg, payloads)
+
         self.async_task_scheduler.submit_task(
             self.get_records, self.build_query_condition(), self.page_num, self.page_size,
-            finished_callback=finished_callback)
+            finished_callback=handle_result)
 
     def async_refresh_table(self):
         """异步刷新表格数据"""
@@ -1094,8 +1157,14 @@ class BaseTableWidget(QWidget):
             QMessageBox.warning(self, "错误", msg)
             return
         data_list, total = table_data
+        self.current_page_records = list(data_list)
+        self.selected_rows.clear()
         self.table.setRowCount(len(data_list))
         for row, data in enumerate(data_list):
+            row_key = self.get_row_key(data)
+            if row_key is not None:
+                self.selected_records[row_key] = data
+
             # 复选框列
             # chk = QCheckBox()
             # chk.stateChanged.connect(lambda state, r=row: self.update_selection(state, r))
@@ -1118,6 +1187,11 @@ class BaseTableWidget(QWidget):
             layout.setContentsMargins(0, 0, 0, 0)
             cell_widget.setLayout(layout)
             cell_widget.setStyleSheet("QWidget { background-color: white; }")
+            check_box.blockSignals(True)
+            check_box.setChecked(row_key in self.selected_keys)
+            check_box.blockSignals(False)
+            if row_key in self.selected_keys:
+                self.selected_rows.add(row)
             # cell_widget.setBackground(QBrush(QColor(255, 255, 255)))
             self.table.setCellWidget(row, 0, cell_widget)
             # self.table.setItem(row, 0, cell_widget)
@@ -1125,8 +1199,7 @@ class BaseTableWidget(QWidget):
 
             # 数据列
             for col in range(1, self.table.columnCount()):
-                header_text = self.table.horizontalHeaderItem(col).text()
-                field_name = self.field_map[header_text]
+                field_name = self._table_headers[col].field_name
                 value = data.get(field_name, "")
                 if isinstance(value, datetime):
                     value = value.strftime("%Y-%m-%d %H:%M:%S")
@@ -1152,14 +1225,19 @@ class BaseTableWidget(QWidget):
                     item.setFlags(item.flags() & ~Qt.ItemIsEditable)  # 禁用编辑
                     self.table.setItem(row, col, item)
 
-        self.total_pages = (total + self.page_size - 1) // self.page_size
+        calculated_total_pages = max(1, (total + self.page_size - 1) // self.page_size)
+        if self.page_num > calculated_total_pages:
+            self.page_num = calculated_total_pages
+            self.total_pages = calculated_total_pages
+            self.async_get_data(self.render_table)
+            return
+
+        self.total_pages = calculated_total_pages
         self.lbl_total.setText(f"共{total}条")
         self.lbl_page.setText(f"{self.page_num}/{self.total_pages}")
         self.update_pagination(total)
-        # 刷新表格时更新当前页行号记录
         self.current_page_rows = set(range(self.table.rowCount()))
-        # 刷新表格时，清空已经选中的行
-        self.selected_rows.clear()
+        self._update_selection_label()
 
     def is_rich_text(self, text: str) -> bool:
         """
@@ -1225,25 +1303,17 @@ class BaseTableWidget(QWidget):
         return {}
 
     def update_pagination(self, total_count: int):
-        max_page = (total_count + self.page_size - 1) // self.page_size
+        max_page = max(1, (total_count + self.page_size - 1) // self.page_size)
         self.btn_prev.setEnabled(self.page_num > 1)
         self.btn_next.setEnabled(self.page_num < max_page)
 
-    def update_selection(self, state: int, row: int):
-        """更新选中行"""
-        if state == Qt.Checked:
-            self.selected_rows.add(row)
-        else:
-            self.selected_rows.discard(row)
+    def get_row_key(self, record: dict):
+        """返回记录的稳定主键。子类可重写以支持其他主键字段。"""
+        return record.get("id")
 
     def get_selected_ids(self) -> List[int]:
-        """获取选中行的ID"""
-        ids = []
-        for row in self.selected_rows:
-            item = self.table.item(row, 1)  # 假设ID在第1列
-            if item:
-                ids.append(int(item.text()))
-        return ids
+        """获取所有页面已选记录的主键。"""
+        return list(self.selected_keys)
 
     def build_query_condition(self) -> dict:
         """
@@ -1303,9 +1373,7 @@ class BaseTableWidget(QWidget):
         self.le_page_num.textChanged.connect(self.validate_page_num)
         validator = QIntValidator(bottom=1)
         self.le_page_num.setValidator(validator)
-        self.btn_go = QPushButton("Go")
-        # 设置按钮的宽度
-        self._optimize_button_width(self.btn_go, "Go")
+        self.btn_go = QPushButton("跳转")
         self.btn_go.clicked.connect(self.go_to_page)
 
         self.cmb_page_size = QComboBox()
@@ -1359,6 +1427,8 @@ class BaseTableWidget(QWidget):
 
     def batch_delete(self):
         """批量删除操作"""
+        if not self.batch_delete_label:
+            return
         selected_ids = self.get_selected_ids()
         if not selected_ids:
             QMessageBox.warning(self, "警告", "请先选择要删除的记录")
@@ -1366,12 +1436,13 @@ class BaseTableWidget(QWidget):
 
         reply = QMessageBox.question(
             self, "确认删除",
-            f"确定要删除选中的{len(selected_ids)}条记录吗？",
+            self.batch_delete_prompt.format(count=len(selected_ids)),
             QMessageBox.Yes | QMessageBox.No
         )
 
         if reply == QMessageBox.Yes:
             if self.prepare_for_delete(selected_ids):
+                self._pending_delete_ids = list(selected_ids)
                 self.do_delete(selected_ids)
 
     def prev_page(self):
@@ -1380,9 +1451,7 @@ class BaseTableWidget(QWidget):
             self.search_with_progress()
 
     def next_page(self):
-        total = self._get_total_count()
-        max_page = (total + self.page_size - 1) // self.page_size
-        if self.page_num < max_page:
+        if self.page_num < self.total_pages:
             self.page_num += 1
             self.search_with_progress()
 
@@ -1496,22 +1565,24 @@ class BaseTableWidget(QWidget):
         返回一行的数据
         :return:
         """
-        return [self._get_row_data(row) for row in self.selected_rows]
+        return [self.selected_records[key] for key in self.selected_keys if key in self.selected_records]
 
     def get_all_rows(self):
         """获取指定行的原始数据"""
-        return [self._get_row_data(row) for row in range(self.table.rowCount())]
+        return list(self.current_page_records)
 
     def _get_row_data(self, row: int) -> dict:
         """
         获取指定行的原始数据
         """
+        if 0 <= row < len(self.current_page_records):
+            return dict(self.current_page_records[row])
+
         data = {}
-        headers = self.get_headers()  # 排除复选框列
+        headers = self._table_headers
 
         for col in range(1, self.table.columnCount()):  # 从第1列开始
-            header_text = self.table.horizontalHeaderItem(col).text()
-            field_name = next((h.field_name for h in headers if h.show_name == header_text), None)
+            field_name = headers[col].field_name if col < len(headers) else None
             if field_name:
                 item = self.table.item(row, col)
                 data[field_name] = item.text() if item else ""
@@ -1553,6 +1624,7 @@ class BaseTableWidget(QWidget):
 
     def render_edit_dialog(self, row: int, row_data: dict, metadata: dict):
         """渲染编辑弹窗（使用最新元数据）"""
+        self.edit_fields.clear()
         # 创建编辑对话框
         self.edit_dialog = QDialog(self)
         self.edit_dialog.setWindowTitle("编辑记录")
@@ -1562,8 +1634,8 @@ class BaseTableWidget(QWidget):
         form_layout = QFormLayout()
         # 第一列为ID列
         id_column = self.get_headers()[0]
-        field_value = str(row_data.get(id_column.field_name, ""))
-        form_layout.addRow(QLabel(id_column.show_name + ":"), QLabel(field_value))
+        record_id = int(row_data[id_column.field_name])
+        form_layout.addRow(QLabel(id_column.show_name + ":"), QLabel(str(record_id)))
 
         headers = self.get_headers()[1:]  # 跳过ID列
 
@@ -1572,7 +1644,10 @@ class BaseTableWidget(QWidget):
                 continue
             field_name = header.field_name
             label_text = header.show_name
-            field_value = str(row_data.get(field_name, ""))
+            field = metadata.get(field_name)
+            key = field.related_field if field and field.related_field in row_data else field_name
+            raw = row_data.get(key)
+            field_value = "" if raw is None else str(raw)
 
             # 根据字段类型+最新元数据创建对应组件
             field = self._create_edit_widget_with_metadata(field_name, field_value, metadata)
@@ -1591,7 +1666,8 @@ class BaseTableWidget(QWidget):
         # 按钮布局（原有逻辑）
         button_layout = QHBoxLayout()
         btn_save = QPushButton("保存")
-        btn_save.clicked.connect(lambda: self.save_edited_data(row))
+        # 窗口打开期间列表可能异步刷新，始终更新打开时的记录。
+        btn_save.clicked.connect(lambda: self.save_edited_data(record_id))
         btn_cancel = QPushButton("取消")
         btn_cancel.clicked.connect(self.edit_dialog.reject)
 
@@ -1617,7 +1693,9 @@ class BaseTableWidget(QWidget):
             for option in options:
                 widget.addItem(option[0], option[1])
             # 匹配当前值（用实际值而非显示文本）
-            current_index = next((i for i, (k, _) in enumerate(options) if str(k) == value), 0)
+            current_index = next((i for i, (_, code) in enumerate(options) if str(code) == value), -1)
+            if current_index < 0:
+                current_index = widget.findText(value)
             widget.setCurrentIndex(current_index)
         elif field_type == "date":
             widget = QLineEdit(value)
@@ -1628,7 +1706,9 @@ class BaseTableWidget(QWidget):
         elif field_type == "text":
             widget = QLineEdit(value)
         elif field_type == "textedit":
-            widget = QTextEdit(value)
+            widget = QTextEdit()
+            widget.setAcceptRichText(False)
+            widget.setPlainText(value)
             widget.setFixedHeight(120)
         elif field_type == "label":
             widget = QLabel(value)
@@ -1654,7 +1734,7 @@ class BaseTableWidget(QWidget):
         """
         return {}
 
-    def save_edited_data(self, row: int):
+    def save_edited_data(self, record_id: int):
         """保存编辑后的数据"""
         # 收集表单数据
         update_data = {}
@@ -1666,7 +1746,19 @@ class BaseTableWidget(QWidget):
         #     continue
         for field_name, field in self.edit_fields.items():
             widget = field.widget
-            if isinstance(widget, QComboBox):
+            if field.readonly or widget is None or isinstance(widget, QLabel):
+                continue
+            if field.value_getter:
+                try:
+                    update_data[field_name] = field.value_getter()
+                except BusinessException as exc:
+                    QMessageBox.warning(self, "验证错误", str(exc))
+                    return
+            elif isinstance(widget, QComboBox):
+                if widget.currentIndex() < 0:
+                    label = next(h.show_name for h in self.get_headers() if h.field_name == field_name)
+                    QMessageBox.warning(self, "选项无效", f"请重新选择{label}，原值已不在可用选项中。")
+                    return
                 # 获取字段属性配置
                 if not field.related_field:
                     update_data[field_name] = widget.currentData()
@@ -1677,11 +1769,8 @@ class BaseTableWidget(QWidget):
                 update_data[field_name] = widget.text()
             elif isinstance(widget, QTextEdit):
                 update_data[field_name] = widget.toPlainText()
-            elif isinstance(widget, (QLabel, None)):
-                continue  # 跳过只读字段
 
         # 执行更新
-        record_id = int(self.table.item(row, 1).text())  # 假设ID在第1列
         if self.prepare_for_update(record_id, update_data):
             self.do_update(record_id, update_data)
 
@@ -1974,6 +2063,12 @@ class BaseTableWidget(QWidget):
         if not success:
             QMessageBox.warning(self, "错误", msg)
         else:
+            for row_id in getattr(self, "_pending_delete_ids", []):
+                self.selected_keys.discard(row_id)
+                self.selected_records.pop(row_id, None)
+            self._pending_delete_ids = []
+            self.selected_rows.clear()
+            self._update_selection_label()
             self.async_refresh_table()
             QMessageBox.information(self, "成功", "删除成功")
 

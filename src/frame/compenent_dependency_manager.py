@@ -1,6 +1,8 @@
 import os
+import importlib
 import subprocess
 import sys
+import threading
 from typing import List, Optional
 import logging
 # 替换 pkg_resources，使用标准库 importlib.metadata
@@ -8,6 +10,7 @@ from importlib.metadata import PackageNotFoundError, distribution
 
 class ComponentDependencyManager:
     """组件第三方依赖管理器"""
+    _lock = threading.RLock()
     @staticmethod
     def _get_component_requirements_path(component_path: str) -> Optional[str]:
         """获取组件对应的requirements.txt路径"""
@@ -52,6 +55,8 @@ class ComponentDependencyManager:
     @staticmethod
     def install_dependency(dep_name: str, install_dir: Optional[str] = None):
         """安装单个依赖（支持自定义安装目录）"""
+        if getattr(sys, "frozen", False):
+            raise RuntimeError(f"发布版缺少依赖 {dep_name}，请安装包含该依赖的组件依赖包后重启客户端")
         # 构造安装命令
         cmd = [sys.executable, "-m", "pip", "install", dep_name]
         # 自定义安装目录（避免污染全局环境）
@@ -64,10 +69,10 @@ class ComponentDependencyManager:
 
         # 执行安装
         try:
-            subprocess.check_call(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            subprocess.run(cmd, capture_output=True, text=True, errors="replace", check=True)
             return True
         except subprocess.CalledProcessError as e:
-            raise Exception(f"依赖{dep_name}安装失败：{e.stderr.decode('utf-8')}")
+            raise RuntimeError(f"依赖{dep_name}安装失败：{e.stderr or e.stdout or str(e)}") from e
 
     def handle_component_dependencies(self, component_path: str, custom_install_dir: str) -> bool:
         """
@@ -76,31 +81,32 @@ class ComponentDependencyManager:
         :param custom_install_dir: 组件依赖统一安装目录
         :return: 依赖处理是否成功
         """
-        # 1. 获取requirements.txt
-        requirements_path = self._get_component_requirements_path(component_path)
-        if not requirements_path:
-            return True  # 无依赖文件，直接返回成功
-        # 避免重复安装，check_dependency的时候会进入该目录监测
-        if custom_install_dir not in sys.path:
-            sys.path.append(custom_install_dir)
-        # 2. 解析依赖列表
-        dependencies = self._parse_requirements(requirements_path)
-        if not dependencies:
-            return True
+        with self._lock:
+            if custom_install_dir not in sys.path:
+                sys.path.append(custom_install_dir)
+            requirements_path = self._get_component_requirements_path(component_path)
+            if not requirements_path:
+                return True
 
-        # 3. 检查并安装缺失依赖
-        for dep in dependencies:
-            if not self.check_dependency(dep):
-                logging.info(f"组件依赖{dep}未安装，正在自动安装...")
+            for dep in self._parse_requirements(requirements_path):
                 try:
+                    if self.check_dependency(dep):
+                        continue
+                    package = dep.split("==", 1)[0].strip()
+                    try:
+                        installed = distribution(package)
+                    except PackageNotFoundError:
+                        installed = None
+                    if installed is not None:
+                        # The active import environment may already hold this version. Installing
+                        # another copy in the shared target cannot safely replace its modules.
+                        raise RuntimeError(f"依赖 {package} 当前为 {installed.version}，需要 {dep}；"
+                                           "请在客户端停止运行时准备相容依赖后重启")
                     self.install_dependency(dep, custom_install_dir)
-                    logging.info(f"依赖{dep}安装成功")
-                except Exception as e:
-                    logging.error(f"依赖{dep}安装失败：{e}")
+                    importlib.invalidate_caches()
+                    if not self.check_dependency(dep):
+                        raise RuntimeError(f"依赖 {dep} 安装后未能正确识别")
+                except Exception as exc:
+                    logging.error(f"依赖{dep}处理失败：{exc}")
                     return False
-
-        # 4. 将自定义依赖目录加入系统路径
-        if custom_install_dir not in sys.path:
-            sys.path.append(custom_install_dir)
-
-        return True
+            return True

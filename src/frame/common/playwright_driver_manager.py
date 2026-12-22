@@ -336,7 +336,7 @@ class WebDriverManager:
             "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
             "bypass_csp": True,
         }
-        if driver_config.browser_type == "0":
+        if driver_config.browser_type == "0" and driver_config.headless_mode != "1":
             # chrome的窗口最大化配置
             # 无头模式-该参数失效，需要采用设置分辨率的方式最大化！
             # 有头模式-该参数生效，则设置分辨率的方式会失效！
@@ -345,7 +345,8 @@ class WebDriverManager:
         # 获取屏幕分辨率
         screen_width, screen_height = self.get_screen_resolution()
         # 通过设置分辨率的方式让窗口最大化，火狐必须，chrome有头则自动被忽略
-        context_options["viewport"] = {"width": screen_width, "height": screen_height}
+        if not context_options.get("no_viewport"):
+            context_options["viewport"] = {"width": screen_width, "height": screen_height}
 
         return context_options
 

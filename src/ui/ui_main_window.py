@@ -11,7 +11,7 @@ from sympy import false
 from src.utils.process_utils import ProcessUtils
 
 sys.coinit_flags = 2
-from PyQt5.QtCore import Qt, pyqtSignal, QSharedMemory, QSystemSemaphore, QTimer, QThread, qInstallMessageHandler
+from PyQt5.QtCore import Qt, QSize, pyqtSignal, QSharedMemory, QSystemSemaphore, QTimer, QThread, qInstallMessageHandler
 from PyQt5.QtGui import QFont, QIcon
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QListWidget, QStackedWidget,
@@ -23,8 +23,10 @@ from src.frame.common import constants
 from src.frame.common.activate_manager import ActivationManager
 from src.frame.common.common import release
 from src.frame.common.qt_log_redirector import LOG, qt_logger
+from src.frame.dao.db_manager import db
 from src.ui.config_center.ui_config_center import ConfigCenterWidget
 from src.ui.running_center.ui_running_center import RunningCenterWidget
+from src.ui.widgets.desktop_style import MUTED, NAVIGATION, SUCCESS, desktop_theme, navigation_icon, set_tone, use_theme
 from src.utils.sys_path_utils import SysPathUtils
 
 
@@ -50,10 +52,14 @@ class BasePage(QWidget):
 # ======================== 具体业务页面实现 ========================
 class ConfigCenterPage(BasePage):
     """1. 模板选择页面"""
+    batch_open_requested = pyqtSignal(int)
+
 
     def init_ui(self):
         ly_main = QVBoxLayout()
-        ly_main.addWidget(ConfigCenterWidget())
+        settings = ConfigCenterWidget()
+        settings.tab_quick_create.batch_open_requested.connect(self.batch_open_requested)
+        ly_main.addWidget(settings)
         self.setLayout(ly_main)
 
 @dataclass(init=false)
@@ -305,6 +311,7 @@ class MainWindow(QMainWindow):
     def init_ui(self):
         # 1. 创建中心部件和主布局（水平布局：左导航 + 右内容）
         central_widget = QWidget()
+        central_widget.setObjectName("desktopContent")
         main_layout = QHBoxLayout(central_widget)
         main_layout.setSpacing(0)  # 取消布局间距
         main_layout.setContentsMargins(0, 0, 0, 0)  # 取消内边距
@@ -358,16 +365,6 @@ class MainWindow(QMainWindow):
         self.setStatusBar(self.status_bar)
 
         # 1. 状态栏基础样式
-        self.status_bar.setStyleSheet("""
-            QStatusBar {
-                background-color: #f0f0f0;
-                font-size: 12px;
-                border-top: 1px solid #cccccc;
-            }
-            QStatusBar QLabel {
-                padding: 0 5px;  /* 文字左右间距 */
-            }
-        """)
 
         # 2. 左侧标签：激活状态（左对齐）
         self.left_label = QLabel("激活状态：未激活")
@@ -423,23 +420,18 @@ class MainWindow(QMainWindow):
         left_layout.setSpacing(8)
 
         # 2.1 激活状态标签
-        self.left_label = QLabel("激活状态：未激活")
+        self.left_label = QLabel("激活状态：未激活" if self.is_need_activate else "无需激活")
         self.left_label.setAlignment(Qt.AlignLeft)
-        self.left_label.setStyleSheet("color: #FF4444; font-weight: bold;")
+        if self.is_need_activate:
+            set_tone(self.left_label, "error")
 
         # 2.2 运行状态指示灯（圆形）
-        self.running_indicator = QLabel()
-        self.running_indicator.setFixedSize(12, 12)  # 指示灯大小
-        self.running_indicator.setStyleSheet("""
-            QLabel {
-                background-color: #FF7F27;  /* 初始红色：停止状态 */
-                border-radius: 6px;         /* 圆形：宽度/高度的一半 */
-            }
-        """)
+        self.running_indicator = QWidget()
+        self.running_indicator.setFixedSize(8, 8)
 
         # 2.3 运行状态文字说明
         self.running_label = QLabel("状态：待机")
-        self.running_label.setStyleSheet("color: #FF7F27; font-weight: bold;")
+        self.update_running_indicator(False)
 
         # 添加到左侧容器
         left_layout.addWidget(self.left_label)
@@ -450,17 +442,12 @@ class MainWindow(QMainWindow):
         # 3. 右侧标签：剩余时间（右对齐）
         self.right_label = QLabel("剩余时间：--")
         self.right_label.setAlignment(Qt.AlignRight)
-        self.right_label.setStyleSheet("color: #333333;")
         self.status_bar.addPermanentWidget(self.right_label)
+        self.right_label.setVisible(self.is_need_activate)
 
         # 4. 图层演示：添加一个悬浮提示标签（层级更高）
-        self.layer_label = QLabel(" ✨ 高级版功能已解锁 ")
-        self.layer_label.setStyleSheet("""
-            background-color: #4CAF50;
-            color: white;
-            border-radius: 8px;
-            padding: 2px 8px;
-        """)
+        self.layer_label = QLabel("高级版功能已解锁")
+        set_tone(self.layer_label, "success")
         self.layer_label.setAlignment(Qt.AlignCenter)
         self.status_bar.addWidget(self.layer_label)
         self.layer_label.raise_()
@@ -468,33 +455,15 @@ class MainWindow(QMainWindow):
 
     # @pyqtSlot(bool)
     def update_running_indicator(self, is_running: bool):
-        """
-        更新运行状态指示灯
-        :param is_running: True-运行中（绿色），False-停止（红色）
-        """
-        if is_running:
-            # 运行中：绿色指示灯 + 绿色文字
-            self.running_indicator.setStyleSheet("""
-                   QLabel {
-                       background-color: #4CAF50;
-                       border-radius: 6px;
-                   }
-               """)
-            self.running_label.setText("状态：运行中")
-            self.running_label.setStyleSheet("color: #4CAF50; font-weight: bold;")
-        else:
-            # 停止：红色指示灯 + 红色文字
-            self.running_indicator.setStyleSheet("""
-                   QLabel {
-                       background-color: #FF7F27;
-                       border-radius: 6px;
-                   }
-               """)
-            self.running_label.setText("状态：待机")
-            self.running_label.setStyleSheet("color: #FF7F27; font-weight: bold;")
+        color = SUCCESS if is_running else MUTED
+        self.running_indicator.setStyleSheet(f"background: {color}; border-radius: 4px;")
+        self.running_label.setText("状态：运行中" if is_running else "状态：待机")
+        set_tone(self.running_label, "success" if is_running else "")
 
     def on_activation_status_changed(self, is_activated, remaining_text):
         """激活状态变化时更新UI"""
+        if not self.is_need_activate:
+            return
         # 更新状态栏
         # suffix = "请联系管理员VX：glowing3925"
         # status_text = f"激活状态：{'已激活' if is_activated else '未激活'} | {remaining_text}"
@@ -503,11 +472,11 @@ class MainWindow(QMainWindow):
         # 1. 更新左侧激活状态标签
         if is_activated:
             self.left_label.setText("激活状态：已激活")
-            self.left_label.setStyleSheet("color: #2E8B57; font-weight: bold;")
+            set_tone(self.left_label, "success")
             self.layer_label.setVisible(True)  # 显示图层提示标签
         else:
             self.left_label.setText(f"激活状态：未激活")
-            self.left_label.setStyleSheet("color: #FF4444; font-weight: bold;")
+            set_tone(self.left_label, "error")
             self.layer_label.setVisible(False)  # 隐藏图层提示标签
 
         # 2. 更新右侧剩余时间标签
@@ -519,27 +488,32 @@ class MainWindow(QMainWindow):
     def create_nav_widget(self):
         """创建左侧导航栏"""
         nav_widget = QWidget()
-        nav_widget.setFixedWidth(130)  # 固定导航栏宽度
+        nav_widget.setObjectName("desktopSidebar")
+        nav_widget.setFixedWidth(142)
         nav_layout = QVBoxLayout(nav_widget)
-        nav_layout.setContentsMargins(0, 0, 0, 0)
+        nav_layout.setContentsMargins(8, 12, 8, 8)
 
         # 导航列表
         self.nav_list = QListWidget()
-        self.nav_list.setStyleSheet("QListWidget::item { height: 60px; font-size: 14px;}")
+        self.nav_list.setObjectName("desktopNavigation")
+        self.nav_list.setAccessibleName("主导航")
+        self.nav_list.setIconSize(QSize(18, 18))
+        self.nav_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.nav_list.setSelectionMode(QListWidget.SingleSelection)
 
         # 导航项（与页面一一对应）
         nav_items = [
-            "🔆配置中心",
-            "️🔥运行中心",
-            "📒运行日志",
+            ("配置中心", "settings"),
+            ("运行中心", "batches"),
+            ("运行日志", "logs"),
         ]
         if self.is_need_activate:
-            nav_items.append("🔑激  活")
-        for item_text in nav_items:
-            item = QListWidgetItem(item_text)
-            item.setTextAlignment(Qt.AlignCenter)  # 文字居中
+            nav_items.append(("软件激活", "activation"))
+        for label, icon in nav_items:
+            item = QListWidgetItem(navigation_icon(icon), label)
+            item.setData(Qt.UserRole, icon)
             self.nav_list.addItem(item)
+        desktop_theme().changed.connect(self._update_navigation_icons)
 
         # 绑定导航点击事件（切换页面）
         self.nav_list.currentRowChanged.connect(self.switch_page)
@@ -549,11 +523,17 @@ class MainWindow(QMainWindow):
         nav_layout.addWidget(self.nav_list)
         return nav_widget
 
+    def _update_navigation_icons(self):
+        for row in range(self.nav_list.count()):
+            item = self.nav_list.item(row)
+            item.setIcon(navigation_icon(item.data(Qt.UserRole)))
+
     def create_stacked_widget(self):
         """创建右侧堆叠窗口（存放所有业务页面）"""
         stacked_widget = QStackedWidget()
         # 注册页面（低耦合核心：新增页面只需在这里添加）
         self.config_center_page = ConfigCenterPage()
+        self.config_center_page.batch_open_requested.connect(self.open_task_batch)
         self.running_center_page = RunningCenterPage()
         self.running_center_page.running_status_refresh_signal.connect(self.update_running_indicator)
         # self.running_center_page.running_status_refresh_signal.connect(self.resource_monitor.free_resource)
@@ -580,183 +560,45 @@ class MainWindow(QMainWindow):
         """切换堆叠窗口的页面"""
         self.stacked_widget.setCurrentIndex(index)
 
+    def open_task_batch(self, batch_id):
+        try:
+            batch = db.task_batch_dao.get_by_id(batch_id)
+        except Exception as exc:
+            QMessageBox.warning(self, "无法打开批次", str(exc))
+            return
+        if not batch:
+            QMessageBox.warning(self, "批次不可用", f"批次 ID {batch_id} 已不存在。")
+            return
+        running = self.running_center_page.running_center_widget.tab_execute_task
+        page = (running.semi_automation_task_page if batch["run_mode"] == 2
+                else running.full_automation_task_page)
+        self.nav_list.setCurrentRow(self.stacked_widget.indexOf(self.running_center_page))
+        running.tab_widget.setCurrentWidget(page)
+        page.tbl_task_batch.show_batch(batch["id"], batch["batch_no"])
+
     def show_message(self, msg_type, msg_content):
         """统一处理页面发送的消息（示例：后续可扩展为弹窗/日志栏）"""
         print(f"[{msg_type.upper()}] {msg_content}")
 
-    def set_global_font_advanced(self):
-        """按平台动态设置字体"""
-        font_config = {
-            "win32": {  # Windows
-                "family": "Microsoft YaHei, 微软雅黑, Segoe UI, sans-serif",
-                "size": 12
-            },
-            "darwin": {  # Mac
-                "family": "PingFang SC, Hiragino Sans GB, 微软雅黑, sans-serif",
-                "size": 13
-            },
-            "linux": {  # Linux
-                "family": "Source Han Sans SC, Roboto, Arial, sans-serif",
-                "size": 11
-            }
-        }
-        # 获取当前平台配置
-        platform = sys.platform
-        config = font_config.get(platform, font_config["win32"])  # 兜底Windows配置
-
-        # 设置全局字体
-        global_font = QFont(config["family"], config["size"])
-        QApplication.setFont(global_font)
-
     def set_style(self):
-        """设置全局样式（美化UI）"""
-        # 设置全局字体
-        # font = QFont("微软雅黑", 10)
-        # font = QFont("PingFang SC", 11)
-        # QApplication.setFont(font)
-        self.set_global_font_advanced()
-        style_one = """
-            QListWidget {
-                background-color: #f8f9fa;  /* 浅灰色底色 */
-                color: #212529;             /* 深灰色文字 */
-                border: 1px solid #dee2e6;
-            }
-            QListWidget::item {  /* 列表项基础样式 */
-                height: 60px;     /* 列表项高度 */
-                font-size: 14px;  /* 字体大小（修改此处会生效） */
-                text-align: center; /* 文字居中（补充优化） */
-            }
-            QListWidget::item:selected {
-                background-color: #0d6efd;  /* 蓝色选中项 */
-                color: white;
-            }
-            QMenu::item:selected {
-                background-color: #198754;  /* 选中背景色 */
-                color: white;
-            }
-            QListWidget::item:hover {
-                background-color: #e9ecef;  /* 悬浮浅灰 */
-            }
-        """
-
-        style_two = """
-            QListWidget {
-                background-color: #fff8f0;  /* 浅橙底色 */
-                color: #e67700;             /* 橙文字 */
-                border: 1px solid #dee2e6;
-            }
-            QListWidget::item {  /* 列表项基础样式 */
-                height: 60px;     /* 列表项高度 */
-                font-size: 14px;  /* 字体大小（修改此处会生效） */
-                text-align: center; /* 文字居中（补充优化） */
-            }
-            QListWidget::item:selected {
-                background-color: #e67700;  /* 橙色选中项 */
-                color: white;
-            }
-            QMenu::item:selected {
-                background-color: #198754;  /* 选中背景色 */
-                color: white;
-            }
-            QListWidget::item:hover {
-                background-color: #fff3e0;
-            }
-        """
-
-        style_three = """
-            QListWidget {
-                background-color: #e9ecef;  /* 中性浅灰 */
-                color: #212529;
-                border: none;
-            }
-            QListWidget::item {  /* 列表项基础样式 */
-                height: 60px;     /* 列表项高度 */
-                font-size: 14px;  /* 字体大小（修改此处会生效） */
-                text-align: center; /* 文字居中（补充优化） */
-            }
-            QListWidget::item:selected {
-                background-color: #198754;  /* 绿色选中项 */
-                color: white;
-            }
-        """
-
-        style_four = """
-            QListWidget {
-                background-color: #2c3e50;
-                color: white;
-                border: none;
-            }
-            QListWidget::item:selected {
-                background-color: #3498db;
-                color: white;
-            }
-            QListWidget::item:hover {
-                background-color: #34495e;
-            }
-        """
-        # QListWidget::item:hover {
-        #     background-color: #dee2e6;
-        # }
-        # 导航栏样式
-        self.nav_list.setStyleSheet(style_three)
-
-        # 主窗口背景
-        self.centralWidget().setStyleSheet("background-color: #FAFAFA")
-
-        self.setStyleSheet(self.set_comboBox_style())
-
-    def set_comboBox_style(self):
-        """
-        设置下拉列表样式
-
-        QComboBox {
-            background-color: #fff;
-            color: #333;
-            font-size: 13px;
-            height: 35px;
-            padding: 0 10px;
-            border: 1px solid #ccc;
-            border-radius: 4px;
+        families = {
+            "win32": "Microsoft YaHei UI",
+            "darwin": "PingFang SC",
+            "linux": "Sans Serif",
         }
-        QComboBox::drop-down {
-            width: 30px;
-        }
-        QComboBox::down-arrow {
-            color: #666;
-            width: 8px;
-            height: 8px;
-        }
-        QComboBox QAbstractItemView {
-            background-color: white;
-            border: 1px solid #ccc;
-            outline: none;
-        }
-        QComboBox QAbstractItemView::item {
-            height: 30px;
-            padding: 0 10px;
-        }
-        QComboBox QAbstractItemView::item:selected {
-            background-color: #ccc;
-            color: #333;
-        }
+        font = QFont(families.get(sys.platform, "Sans Serif"), 10)
+        QApplication.setFont(font)
+        use_theme(self, NAVIGATION)
 
-        """
 
-        return """
-        /* 全局QComboBox样式 */
-        QComboBox {
-            background-color: #fff;
-            color: #333;            
-        }
-        
-        """
-
-# 自定义Qt日志处理器，输出所有Qt警告/错误
 def qt_message_handler(msg_type, context, msg):
     LOG.info(f"Qt日志[{msg_type}]: {msg} (文件:{context.file}, 行:{context.line})")
 
 # ======================== 程序入口 ========================
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--release-smoke":
+        from src.frame.services.release_smoke import run
+        sys.exit(run(sys.argv[2]))
     try:
         atexit.register(release)
         # 关键步骤：启用高DPI缩放支持（必须在创建QApplication前设置）
@@ -767,6 +609,12 @@ if __name__ == "__main__":
         qInstallMessageHandler(qt_message_handler)  # 安装日志处理器
         app = QApplication([])
         app.setStyle(QStyleFactory.create("Fusion"))  # 统一跨平台样式
+        try:
+            db.init_database()
+        except Exception as exc:
+            LOG.exception("数据库初始化失败")
+            QMessageBox.critical(None, "数据库初始化失败", f"已停止启动，请检查数据库和备份目录。\n{exc}")
+            sys.exit(1)
         win = MainWindow(constants.IS_NEED_ACTIVATION)
         win.show()
         sys.exit(app.exec_())

@@ -3,11 +3,12 @@ from typing import Optional, List
 from PyQt5.QtWidgets import QPushButton, QVBoxLayout, QHBoxLayout, QMessageBox, QWidget
 
 from src.frame.base.ui.base_ui import BaseTabWidget, TabWidgetInfo
+from src.ui.widgets.desktop_style import CONTROLS, TABS, use_theme
 from src.frame.common.activate_manager import ActivationManager
 from src.frame.common.qt_log_redirector import LOG
 from src.frame.dao.async_db_task_scheduler import AsyncTaskScheduler
 from src.frame.dao.db_manager import db
-from src.frame.task_manager import TaskManager
+from src.frame.services.execution_service import task_manager
 from src.ui.running_center.ui_scheduled_task import UIScheduledTask
 from src.ui.running_center.ui_task_batch import UITaskBatch
 
@@ -30,7 +31,7 @@ class FullAutomaticTaskPage(QWidget):
         # 异步任务执行器
         self.async_task_executor: AsyncTaskScheduler = AsyncTaskScheduler()
         # 任务管理器
-        self.task_manager = TaskManager(LOG)
+        self.task_manager = task_manager()
         # 激活管理器
         self.activation_manager = ActivationManager()
         self.activation_manager.activation_status_changed.connect(self.on_activation_status_changed)
@@ -84,33 +85,12 @@ class FullAutomaticTaskPage(QWidget):
         return self.task_manager.is_running
 
     def start_task_batches(self, batch_ids):
-        # 在线程内部执行
         try:
-            task_batches = []
-            for batch_id in batch_ids:
-                task_batch = db.task_batch_dao.get_by_id(batch_id)
-                if not task_batch:
-                    LOG.error(f"未找到任务批次，任务批次ID：{batch_id}")
-                    continue
-                task_batches.append(task_batch)
-            if not task_batches:
-                LOG.error("任务批次不存在！无法运行！")
-                return False, "任务批次不存在！无法运行！"
-
-            if task_batches:
-                action_id = db.action_dao.add_one(
-                    {"batch_ids": ",".join([str(task_batch.get("id")) for task_batch in task_batches])})
-                for task_batch in task_batches:
-                    db.task_batch_dao.update_by_id(task_batch.get("id"), {"action_id": action_id})
-                    task_batch["action_id"] = action_id
-            LOG.info(f"准备初始化任务管理器...")
-            # 启动任务
-            self.task_manager.start_task(task_batches)
-            LOG.info(f"启动任务批次成功...")
+            self.task_manager.start_ids(batch_ids)
             return True, "成功"
-        except Exception as e:
-            LOG.exception(f"启动任务批次失败：{str(e)}")
-            return False, str(e)
+        except Exception as exc:
+            LOG.exception("启动任务批次失败")
+            return False, str(exc)
 
     def on_start_task_batches(self, status, msg, payloads):
         self.btn_start.setEnabled(True)
@@ -183,6 +163,8 @@ class FullAutomaticTaskPage(QWidget):
             return
         else:
             batch_nos = [row.get("batch_no") for row in rows]
+            if QMessageBox.question(self, "确认重置", "将清除选中批次的运行统计并恢复待运行。确定继续？") != QMessageBox.Yes:
+                return
             self.async_task_executor.submit_task(self.task_manager.reset_status, batch_nos,
                                                  finished_callback=self.on_reset_status_finished)
 
@@ -250,7 +232,7 @@ class SemiAutomaticTaskPage(QWidget):
         # 异步任务执行器
         self.async_task_executor: AsyncTaskScheduler = AsyncTaskScheduler()
         # 任务管理器
-        self.task_manager = TaskManager(LOG)
+        self.task_manager = task_manager()
         # 激活管理器
         self.activation_manager = ActivationManager()
         self.activation_manager.activation_status_changed.connect(self.on_activation_status_changed)
@@ -374,37 +356,12 @@ class SemiAutomaticTaskPage(QWidget):
                                              finished_callback=self.on_startup_task_batches)
 
     def start_task_batches(self, batch_ids):
-        """
-        异步运行任务
-        :param batch_ids: 批次ID列表
-        :return:
-        """
         try:
-            task_batches = []
-            for batch_id in batch_ids:
-                task_batch = db.task_batch_dao.get_by_id(batch_id)
-                if not task_batch:
-                    LOG.error(f"未找到任务批次，任务批次ID：{batch_id}")
-                    continue
-                task_batches.append(task_batch)
-            if not task_batches:
-                LOG.error("任务批次不存在！无法运行！")
-                return False, "任务批次不存在！无法运行！"
-
-            if task_batches:
-                action_id = db.action_dao.add_one(
-                    {"batch_ids": ",".join([str(task_batch.get("id")) for task_batch in task_batches])})
-                for task_batch in task_batches:
-                    db.task_batch_dao.update_by_id(task_batch.get("id"), {"action_id": action_id})
-                    task_batch["action_id"] = action_id
-            LOG.info(f"准备初始化任务管理器...")
-            # 启动任务
-            self.task_manager.start_task(task_batches)
-            LOG.info(f"启动任务批次成功...")
+            self.task_manager.start_ids(batch_ids)
             return True, "成功"
-        except Exception as e:
-            LOG.exception(f"启动任务批次失败：{str(e)}")
-            return False, str(e)
+        except Exception as exc:
+            LOG.exception("启动任务批次失败")
+            return False, str(exc)
 
     def on_startup_task_batches(self, status, msg, payloads):
         LOG.debug(f"任务批次启动结果：{status}，{msg}，{payloads}")
@@ -435,7 +392,7 @@ class ScheduledTaskPage(QWidget):
         # 异步任务执行器
         self.async_task_executor: AsyncTaskScheduler = AsyncTaskScheduler()
         # 任务管理器
-        self.task_manager = TaskManager(LOG)
+        self.task_manager = task_manager()
         # 激活管理器
         self.activation_manager = ActivationManager()
         self.activation_manager.activation_status_changed.connect(self.on_activation_status_changed)
@@ -483,33 +440,12 @@ class ScheduledTaskPage(QWidget):
         return self.task_manager.is_running
 
     def start_task_batches(self, batch_ids):
-        # 在线程内部执行
         try:
-            task_batches = []
-            for batch_id in batch_ids:
-                task_batch = db.task_batch_dao.get_by_id(batch_id)
-                if not task_batch:
-                    LOG.error(f"未找到任务批次，任务批次ID：{batch_id}")
-                    continue
-                task_batches.append(task_batch)
-            if not task_batches:
-                LOG.error("任务批次不存在！无法运行！")
-                return False, "任务批次不存在！无法运行！"
-
-            if task_batches:
-                action_id = db.action_dao.add_one(
-                    {"batch_ids": ",".join([str(task_batch.get("id")) for task_batch in task_batches])})
-                for task_batch in task_batches:
-                    db.task_batch_dao.update_by_id(task_batch.get("id"), {"action_id": action_id})
-                    task_batch["action_id"] = action_id
-            LOG.info(f"准备初始化任务管理器...")
-            # 启动任务
-            self.task_manager.start_task(task_batches)
-            LOG.info(f"启动任务批次成功...")
+            self.task_manager.start_ids(batch_ids)
             return True, "成功"
-        except Exception as e:
-            LOG.exception(f"启动任务批次失败：{str(e)}")
-            return False, str(e)
+        except Exception as exc:
+            LOG.exception("启动任务批次失败")
+            return False, str(exc)
 
     def on_start_task_batches(self, status, msg, payloads):
         self.btn_start.setEnabled(True)
@@ -591,7 +527,7 @@ class UIExecuteTask(BaseTabWidget):
         self.scheduled_task_page: Optional[ScheduledTaskPage] = None
 
         super().__init__()
-        self.setStyleSheet(self.STYLE_MODERN)
+        use_theme(self, CONTROLS + TABS)
 
     def add_tab_widgets(self) -> List[TabWidgetInfo]:
         self.full_automation_task_page = FullAutomaticTaskPage()

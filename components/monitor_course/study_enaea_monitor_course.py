@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 from src.frame.base import BaseMonitorCourseTaskNode
+from src.frame.common.exceptions import LoginElsewhereException
 
 
 @dataclass(init=False)
@@ -50,8 +51,7 @@ class StudyEnaeaMonitorCourse(BaseMonitorCourseTaskNode):
         # 检查学习过程中是否有弹窗等异常信息
         is_continue, desc = await self.handle_alert()
         if not is_continue:
-            self.terminate(desc)
-            return
+            raise LoginElsewhereException(desc)
         await self.play_video(self.video_css)
 
     async def handle_alert(self):
@@ -59,20 +59,16 @@ class StudyEnaeaMonitorCourse(BaseMonitorCourseTaskNode):
         处理休息提醒，课程联系学习超过20分钟会提示休息，此时需要点击确定按钮，让课程继续
         :return:
         """
-        continue_flag = True
-        desc = ""
         btn_continue = await self.get_elem_by_xpath("//td[@class='td-content']//button")
         el_tips = await self.get_elem_by_xpath("//td[@class='td-content']//div[@class='dialog-content']")
         if el_tips and "您的帐号已退出或已在其它地点登录" in await el_tips.text_content():
-            self.logger.info("帐号已退出或已在其它地点登录，学习结束！")
-            continue_flag = False
-            desc = "帐号已退出或已在其它地点登录"
+            raise LoginElsewhereException("您的帐号已退出或已在其它地点登录")
 
         if btn_continue:
             await btn_continue.click()
             self.logger.info("点击”继续学习“按钮")
 
-        return continue_flag, desc
+        return True, ""
 
     async def is_video_load_error(self):
         is_error = False

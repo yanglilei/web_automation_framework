@@ -2,7 +2,7 @@ from typing import Dict, Optional, Any, List, Tuple
 
 from src.frame.common.decorator.singleton import singleton
 from src.frame.common.exceptions import BusinessException
-from src.frame.dao.base_db import BaseDB
+from src.frame.dao.base_db import BaseDB, config_object
 
 
 @singleton
@@ -42,95 +42,93 @@ CREATE INDEX IF NOT EXISTS idx_tb_task_batch_status ON tb_task_batch(execute_sta
 """
         return sql.strip()
 
-    def add_one(self, task_batch: Dict[str, Any]) -> int:
-        if self.get_by_batch_no(task_batch["batch_no"]):
-            raise BusinessException("该任务批次已存在！")
+    def _prepare_fields(self, data):
+        fields = dict(data)
+        if "global_config" in fields:
+            fields["global_config"] = self.json_serialize(config_object(fields["global_config"], "批次全局参数"))
+        if "user_info" in fields and fields["user_info"] != "":
+            users = fields["user_info"]
+            if isinstance(users, str):
+                users = self.json_deserialize(users, "批次用户信息")
+            if not isinstance(users, (dict, list)):
+                raise BusinessException("批次用户信息必须为 JSON 对象或数组")
+            fields["user_info"] = self.json_serialize(users)
+        return fields
 
-        sql = """INSERT INTO tb_task_batch (task_tmpl_id, task_tmpl_name, business_type, project_id, project_name, user_info, priority, 
-        queue_time, execute_status, user_mode, run_mode, batch_no, global_config, total_user, success_user, fail_user) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
-        params = (task_batch.get("task_tmpl_id"), task_batch.get("task_tmpl_name"),
-                  task_batch.get("business_type"),
-                  task_batch.get("project_id"), task_batch.get("project_name"),
-                  task_batch.get("user_info"),
-                  task_batch.get("priority"), task_batch.get("queue_time"), task_batch.get("execute_status"),
-                  task_batch.get("user_mode"), task_batch.get("run_mode"),
-                  task_batch.get("batch_no"), task_batch.get("global_config"), task_batch.get("total_user"),
-                  task_batch.get("success_user"), task_batch.get("fail_user"))
-        with self.get_db_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(sql, params)
-            return cursor.lastrowid
+    def _read_batch(self, row):
+        if row is None:
+            return None
+        batch = dict(row)
+        label = f"批次 {batch['batch_no']}"
+        batch["user_info"] = self.json_deserialize(batch["user_info"], label + " 用户信息")
+        if not isinstance(batch["user_info"], (dict, list)):
+            raise BusinessException(f"{label} 用户信息必须为 JSON 对象或数组")
+        batch["global_config"] = config_object(batch["global_config"], label + " 全局参数")
+        return batch
+
+    def add_one(self, task_batch: Dict[str, Any]) -> int:
+        return self.batch_add([task_batch])[0]
 
     def batch_add(self, task_batches: List[Dict[str, Any]]):
-        sql = """INSERT INTO tb_task_batch (task_tmpl_id, task_tmpl_name, business_type, project_id, project_name, user_info, priority, 
-        queue_time, execute_status, user_mode, run_mode, batch_no, global_config, total_user, success_user, fail_user) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
-        data_tuples = []
-        for task_batch in task_batches:
-            data_tuple = (task_batch.get("task_tmpl_id"), task_batch.get("task_tmpl_name"),
-                          task_batch.get("business_type"), task_batch.get("project_id"), task_batch.get("project_name"),
-                          task_batch.get("user_info"),
-                          task_batch.get("priority"), task_batch.get("queue_time"), task_batch.get("execute_status"),
-                          task_batch.get("user_mode"), task_batch.get("run_mode"),
-                          task_batch.get("batch_no"), task_batch.get("global_config"), task_batch.get("total_user"),
-                          task_batch.get("success_user"), task_batch.get("fail_user"))
-            data_tuples.append(data_tuple)
-
-        with self.get_db_connection() as conn:
-            conn.cursor().executemany(sql, data_tuples)
+        from src.frame.services.batch_service import create
+        with self.get_db_connection(write=True) as conn:
+            ids = []
+            for row in task_batches:
+                info = self.json_deserialize(row.get("user_info")) if isinstance(row.get("user_info"), str) else row.get("user_info") or {}
+                overrides = config_object(row.get("global_config"), "批次全局参数")
+                ids.append(create(conn, row["task_tmpl_id"], row.get("user_mode", 1), info,
+                                  overrides=overrides, priority=row.get("priority", 5),
+                                  run_mode=row.get("run_mode"), batch_no=row.get("batch_no")))
+            return ids
 
     def get_by_batch_no(self, batch_no: str) -> Optional[Dict[str, Any]]:
         sql = """SELECT * FROM tb_task_batch WHERE batch_no = ?"""
         with self.get_db_connection() as conn:
             row = conn.execute(sql, (batch_no,)).fetchone()
-            row_ = self.dict_from_row(row)
-            if row_:
-                row_["user_info"] = self.json_deserialize(row_["user_info"])
-                row_["global_config"] = self.json_deserialize(row_["global_config"])
-        return row_
+            return self._read_batch(row)
 
     def get_by_batch_nos(self, batch_nos: List[str]) -> List[Dict[str, Any]]:
         """根据批次号列表批量获取记录"""
         sql = "SELECT * FROM tb_task_batch WHERE batch_no IN ({})".format(", ".join(["?"] * len(batch_nos)))
         with self.get_db_connection() as conn:
             rows = conn.execute(sql, batch_nos).fetchall()
-            rows_ = [self.dict_from_row(row) for row in rows]
-            for row in rows_:
-                row["user_info"] = self.json_deserialize(row["user_info"])
-                row["global_config"] = self.json_deserialize(row["global_config"])
-        return rows_
+            return [self._read_batch(row) for row in rows]
 
     def get_by_id(self, batch_id: str) -> Optional[Dict[str, Any]]:
         """根据主键ID获取记录"""
         sql = "SELECT * FROM tb_task_batch WHERE id = ?"
         with self.get_db_connection() as conn:
             row = conn.execute(sql, (batch_id,)).fetchone()
-            row_ = self.dict_from_row(row)
-            if row_:
-                row_["user_info"] = self.json_deserialize(row_["user_info"])
-                row_["global_config"] = self.json_deserialize(row_["global_config"])
-        return row_
+            return self._read_batch(row)
 
     def get_by_ids(self, batch_ids: List[str]) -> List[Dict[str, Any]]:
         """根据主键ID列表批量获取记录"""
         sql = "SELECT * FROM tb_task_batch WHERE id IN ({})".format(", ".join(["?"] * len(batch_ids)))
         with self.get_db_connection() as conn:
             rows = conn.execute(sql, batch_ids).fetchall()
-            rows_ = [self.dict_from_row(row) for row in rows]
-            for row in rows_:
-                row["user_info"] = self.json_deserialize(row["user_info"])
-                row["global_config"] = self.json_deserialize(row["global_config"])
-        return rows_
+            return [self._read_batch(row) for row in rows]
 
     def delete_one(self, batch_id: int) -> bool:
         """删除任务批次"""
-        sql = """DELETE FROM tb_task_batch WHERE id = ?"""
         try:
-            with self.get_db_connection() as conn:
-                conn.execute(sql, (batch_id,))
+            self.delete_by_ids([batch_id])
             return True
         except:
             self.logger.exception(f"删除任务批次失败 | 任务批次ID：{batch_id}")
             return False
+
+    @staticmethod
+    def _check_edit(conn, column, value, fields):
+        mutable = {"total_user", "success_user", "fail_user", "execute_status", "action_id"}
+        changes = set(fields) - mutable
+        if not changes:
+            return
+        row = conn.execute(f"""SELECT b.execute_status, s.batch_id FROM tb_task_batch b
+            LEFT JOIN tb_batch_config_snapshot s ON s.batch_id=b.id WHERE b.{column}=?""", (value,)).fetchone()
+        if row and row["execute_status"] == 1:
+            raise BusinessException("已提交或运行中的批次不可修改参数")
+        if row and row["batch_id"] is not None and changes - {"priority", "remark"}:
+            raise BusinessException("快照批次请使用配置同步入口")
 
     def update_by_id(self, batch_id: str, update_info: Dict[str, Any]):
         """
@@ -143,12 +141,7 @@ CREATE INDEX IF NOT EXISTS idx_tb_task_batch_status ON tb_task_batch(execute_sta
         if "id" in update_info:
             raise ValueError("任务批次主键ID不可修改！")
 
-        record = self.get_by_id(batch_id)
-        if not record:
-            raise BusinessException("任务批次不存在！")
-
-        # if record.get("batch_no") != update_info.get("batch_no") and self.get_by_batch_no(update_info.get("batch_no")):
-        #     raise BusinessException("该任务批次已存在！")
+        update_info = self._prepare_fields(update_info)
 
         # 2. 过滤空字段，组装更新SQL
         update_fields = []
@@ -165,8 +158,10 @@ CREATE INDEX IF NOT EXISTS idx_tb_task_batch_status ON tb_task_batch(execute_sta
         params.append(batch_id)
         sql = f"UPDATE tb_task_batch SET {','.join(update_fields)} WHERE id = ?"
         # 4. 执行更新
-        with self.get_db_connection() as conn:
-            conn.execute(sql, params)
+        with self.get_db_connection(write=True) as conn:
+            self._check_edit(conn, "id", batch_id, update_info)
+            if not conn.execute(sql, params).rowcount:
+                raise BusinessException("任务批次不存在！")
 
     def add_one_success_user(self, batch_no: str):
         record = self.get_by_batch_no(batch_no)
@@ -194,14 +189,11 @@ CREATE INDEX IF NOT EXISTS idx_tb_task_batch_status ON tb_task_batch(execute_sta
         :return: 操作结果 True/False
         """
         # 1. 安全校验：禁止修改主键ID
+        update_info = self._prepare_fields(update_info)
         if "id" in update_info:
             update_info.pop("id")
         if "batch_no" in update_info:
             update_info.pop("batch_no")
-
-        record = self.get_by_batch_no(batch_no)
-        if not record:
-            raise BusinessException("任务批次不存在！")
 
         # 2. 过滤空字段，组装更新SQL
         update_fields = []
@@ -215,8 +207,10 @@ CREATE INDEX IF NOT EXISTS idx_tb_task_batch_status ON tb_task_batch(execute_sta
         params.append(batch_no)
         sql = f"UPDATE tb_task_batch SET {','.join(update_fields)} WHERE batch_no = ?"
         # 4. 执行更新
-        with self.get_db_connection() as conn:
-            conn.execute(sql, params)
+        with self.get_db_connection(write=True) as conn:
+            self._check_edit(conn, "batch_no", batch_no, update_info)
+            if not conn.execute(sql, params).rowcount:
+                raise BusinessException("任务批次不存在！")
 
     def update_status(self, batch_no: str, execute_status: int):
         """更新任务批次状态"""
@@ -249,7 +243,8 @@ CREATE INDEX IF NOT EXISTS idx_tb_task_batch_status ON tb_task_batch(execute_sta
         return row["total"] if row else 0
 
     def create_query_criteria(self, batch_no: Optional[str] = None, project_name: Optional[str] = None,
-                              project_id: Optional[int] = None, run_mode: Optional[int] = None, execute_status: Optional[int] = None) -> Tuple[
+                              project_id: Optional[int] = None, run_mode: Optional[int] = None,
+                              execute_status: Optional[int] = None, *, batch_id: Optional[int] = None) -> Tuple[
         str, List[Any]]:
         """
         创建查询条件
@@ -262,6 +257,9 @@ CREATE INDEX IF NOT EXISTS idx_tb_task_batch_status ON tb_task_batch(execute_sta
         """
         where_conditions = []
         params = []
+        if batch_id is not None:
+            where_conditions.append("id = ?")
+            params.append(batch_id)
         # 拼接筛选条件
         if batch_no and batch_no.strip():
             where_conditions.append("batch_no LIKE ?")
@@ -292,7 +290,7 @@ CREATE INDEX IF NOT EXISTS idx_tb_task_batch_status ON tb_task_batch(execute_sta
                          project_name: Optional[str] = None,
                          project_id: Optional[int] = None,
                          run_mode: Optional[int] = None,
-                         execute_status: Optional[int] = None) -> List[Dict]:
+                         execute_status: Optional[int] = None, *, batch_id: Optional[int] = None) -> List[Dict]:
         """
         分页查询任务批次列表（核心翻页方法）
         :param page_num: 当前页码，默认1（前端UI通用规则，从1开始）
@@ -310,8 +308,11 @@ CREATE INDEX IF NOT EXISTS idx_tb_task_batch_status ON tb_task_batch(execute_sta
         # SQLite分页核心语法：LIMIT 条数 OFFSET 偏移量（偏移量=(页码-1)*页大小）
         offset = (page_num - 1) * page_size
 
-        sql = "SELECT * FROM tb_task_batch"
-        where_criteria, params = self.create_query_criteria(batch_no, project_name, project_id, run_mode, execute_status)
+        sql = """SELECT tb_task_batch.*, CASE WHEN EXISTS (
+            SELECT 1 FROM tb_batch_config_snapshot s WHERE s.batch_id=tb_task_batch.id
+        ) THEN '配置快照' ELSE '旧版配置' END AS config_status FROM tb_task_batch"""
+        where_criteria, params = self.create_query_criteria(
+            batch_no, project_name, project_id, run_mode, execute_status, batch_id=batch_id)
         sql += where_criteria
 
         # 拼接分页+排序（按创建时间倒序，最新任务在前，符合业务习惯）
@@ -362,21 +363,22 @@ CREATE INDEX IF NOT EXISTS idx_tb_task_batch_status ON tb_task_batch(execute_sta
         sql = """SELECT * FROM tb_task_batch"""
         with self.get_db_connection() as conn:
             rows = conn.execute(sql).fetchall()
-            rows_ = [self.dict_from_row(row) for row in rows]
-            for row in rows_:
-                row["user_info"] = self.json_deserialize(row["user_info"])
-                row["global_config"] = self.json_deserialize(row["global_config"])
-            return rows_
+            return [self._read_batch(row) for row in rows]
 
     def delete_by_ids(self, batch_ids: List[int]):
-        with self.get_db_connection() as conn:
+        with self.get_db_connection(write=True) as conn:
             batch_ids_placeholders = ','.join(['?'] * len(batch_ids))
+            if conn.execute(f"SELECT 1 FROM tb_task_batch WHERE execute_status=1 AND id IN ({batch_ids_placeholders})",
+                            batch_ids).fetchone():
+                raise BusinessException("已提交或运行中的批次不可删除")
             sql = """DELETE FROM tb_task_batch WHERE id IN (%s)""" % batch_ids_placeholders
             conn.execute(sql, batch_ids)
 
-    def reset_status(self, batch_nos: List[str]):
+    def reset_status(self, batch_nos: List[str], *, allow_orphan=False):
         # 重置状态
-        with self.get_db_connection() as conn:
+        with self.get_db_connection(write=True) as conn:
             batch_nos_placeholders = ','.join(['?'] * len(batch_nos))
-            sql = """UPDATE tb_task_batch SET execute_status=0, update_time=datetime('now', 'localtime') WHERE batch_no IN (%s)""" % batch_nos_placeholders
+            if not allow_orphan and conn.execute(f"SELECT 1 FROM tb_task_batch WHERE execute_status=1 AND batch_no IN ({batch_nos_placeholders})", batch_nos).fetchone():
+                raise BusinessException("运行中的批次不可重置")
+            sql = """UPDATE tb_task_batch SET execute_status=0, action_id=NULL, total_user=0, success_user=0, fail_user=0, update_time=datetime('now', 'localtime') WHERE batch_no IN (%s)""" % batch_nos_placeholders
             conn.execute(sql, batch_nos)

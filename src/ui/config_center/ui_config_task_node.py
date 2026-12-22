@@ -42,7 +42,7 @@ class UIConfigTaskNodes(QWidget):
         node_widget = QWidget()
         node_layout = QVBoxLayout(node_widget)
         node_layout.setSpacing(10)
-        self.node_title = QLabel("⚙️ 节点列表（勾选+保存）")
+        self.node_title = QLabel("⚙️ 节点列表（勾选后添加）")
         self.node_title.setFont(QFont("Microsoft YaHei", 11, QFont.Bold))
         node_layout.addWidget(self.node_title)
         node_layout.addWidget(self.ui_node_in_task_config)

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import time
 
 from src.frame.base import BaseMonitorCourseTaskNode
+from src.frame.common.exceptions import LoginElsewhereException
 
 
 @dataclass(init=False)
@@ -70,8 +71,7 @@ class FJRCMonitorCourse(BaseMonitorCourseTaskNode):
                 self.logger.error("可能在别处登录了，退出学习！")
                 # self.stop_learning_flag = True
                 # FJRCLearningTaskMonitor.instance().remove_task(self)
-                self.terminate("在别处登录", True)
-                return
+                raise LoginElsewhereException("页面跳回首页，可能在别处登录")
 
             if not self.is_page_load_error:
                 self.is_page_load_error = True

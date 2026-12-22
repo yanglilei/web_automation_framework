@@ -298,37 +298,10 @@ class XGSBuilder(PyInstallerBuilder):
 
     @classmethod
     def do_build(cls):
-
-        print("=== 步骤1: 备份原始常量文件 ===")
-        # 1. 备份原始常量文件
-        backup_path = cls.backup_file(cls.CONSTANTS_FILE)
-        print(f"已备份常量文件到：{backup_path}")
-
-        print("=== 步骤2: 使用Cython编译关键模块 ===")
-        # 编译前先删除pyd文件
-        for file, _ in cls.BINARYS:
-            if os.path.exists(file):
-                os.remove(file)
-        cmd_segs = ["conda", "activate", cls.CONDA_ENV, "&" if sys.platform.startswith('win') else '&&', "python",
-                    f"{cls.ROOT_PATH}\\cython_script\\frame.py", "build_ext", "--inplace"]
-        cls.run_command(cmd_segs, "Cython编译")
-        time.sleep(2)
-
-        print("=== 步骤3: 使用Pyinstaller打包成exe ===")
-        try:
-            # 2. 替换常量值
-            cls.replace_constants(cls.CONSTANTS_FILE)
-            print(
-                f"已替换常量：APP_NAME={cls.TARGET_APP_NAME}, VERSION={cls.TARGET_VERSION}, IS_NEED_ACTIVATION={cls.TARGET_IS_ACTIVATION}")
-
-            # 3. 调用PyInstaller打包
-            super().build(cls.CONDA_ENV, f"{cls.TARGET_APP_NAME}V{cls.TARGET_VERSION}",
-                          cls.ENTER_FILE, cls.ICON, cls.ADD_DATAS,
-                          cls.EXCLUDES, cls.HIDDEN_IMPORTS, cls.BINARYS)
-        finally:
-            # 4. 恢复原始常量文件
-            cls.restore_file(cls.CONSTANTS_FILE, backup_path)
-            print(f"已恢复常量文件：{cls.CONSTANTS_FILE}")
+        from release_build import build
+        configured = Path.home() / ".conda" / "envs" / cls.CONDA_ENV / "python.exe"
+        python = configured if configured.is_file() else Path(sys.executable)
+        return build(cls.TARGET_VERSION, cls.TARGET_IS_ACTIVATION, python, cls.TARGET_APP_NAME)
 
 
 def build_xgs():
@@ -337,7 +310,7 @@ def build_xgs():
     :return:
     """
     # 打包时要替换的参数（可根据需要修改）
-    XGSBuilder.TARGET_VERSION = "1.1.20"  # 替换后的版本号
+    XGSBuilder.TARGET_VERSION = "1.1.23"  # 替换后的版本号
     XGSBuilder.TARGET_IS_ACTIVATION = False  # 替换后的激活状态
     XGSBuilder.do_build()  # 打包
 

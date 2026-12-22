@@ -6,6 +6,8 @@ from src.frame.base.ui.base_table_widget import BaseTableWidget, EditableField, 
     QueryField
 from src.frame.common.exceptions import BusinessException
 from src.frame.dao.db_manager import db
+from src.frame.services.global_config_service import GlobalConfigService
+from src.ui.widgets.config_dialog import open_config
 from src.ui.config_center.ui_config_task_node import UIConfigTaskNodes
 
 
@@ -177,6 +179,7 @@ class UITaskTmpl(BaseTableWidget):
         menu.addSeparator()
         # 添加自定义菜单选项
         self.config_task_nodes_action = menu.addAction("配置节点")
+        self.preview_action = menu.addAction("预览生效参数")
         return menu
 
     # 重写动作处理方法，处理自定义选项的逻辑
@@ -186,6 +189,8 @@ class UITaskTmpl(BaseTableWidget):
         # 处理子类自定义的菜单动作
         if action == self.config_task_nodes_action:
             self.show_config_dialog(row)
+        elif action == self.preview_action:
+            open_config(self, GlobalConfigService(), template_id=self._get_row_data(row)["id"])
 
     def show_config_dialog(self, row):
         row_data = self._get_row_data(row)

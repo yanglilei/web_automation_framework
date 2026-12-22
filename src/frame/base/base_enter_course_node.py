@@ -4,7 +4,7 @@ from typing import Any, Dict, Tuple
 
 from src.frame.base.base_task_node import BasePYNode
 from src.frame.common.constants import NodeState
-from src.frame.common.exceptions import SessionExpiredException
+from src.frame.common.exceptions import LoginElsewhereException, SessionExpiredException
 
 
 @dataclass(init=False)
@@ -61,13 +61,13 @@ class BaseEnterCourseTaskNode(BasePYNode):
             await self.send_node_output()
             self.logger.info(f"===== 开始学习课程：{self.course_name} =====")
             return True
-        except SessionExpiredException as e:
-            self.pack_result(False, str(e))
-            return False
+        except (SessionExpiredException, LoginElsewhereException):
+            raise
         except Exception as e:
             self.update_learning_status("进入课程异常")
             error_msg = f"进入课程异常：{str(e)}"
             self.pack_result(False, error_msg)
+            self.node_result["outcome"] = "failed"
             self.logger.exception(f"进入课程异常：")
             return False
 

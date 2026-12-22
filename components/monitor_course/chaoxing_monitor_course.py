@@ -10,6 +10,7 @@ from cozepy import MessageObjectString, Message
 from playwright.async_api import Locator, FrameLocator, Page
 
 from src.frame.base.base_monitor_course_node import BaseMonitorCourseTaskNode
+from src.frame.common.exceptions import LoginElsewhereException
 from src.frame.base.playwright_web_operator import PlaywrightWebOperator
 from src.frame.common.exceptions import BusinessException
 from src.frame.common.question_bank import BaseQuestionBankHandler, SimpleQuestionBankHandler
@@ -564,8 +565,7 @@ class ChaoXingMonitorCourse(BaseMonitorCourseTaskNode):
 
         # 处理在别处登录
         if not await self.handle_login_in_other_place():
-            self.terminate("在别处登录", True)
-            return
+            raise LoginElsewhereException("在别处登录")
 
         # 有些页面中既有视频也有测验，可能还有其他的，
         if await self._is_current_tab_finished():

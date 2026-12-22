@@ -1,14 +1,22 @@
-import json
 from typing import List, Tuple, Dict, Callable
 
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QWidget, QPushButton, QMessageBox
 
 from src.frame.base.ui.base_table_widget import BaseTableWidget, EditableField, BaseAsyncImportWorker, TableHeader
+from src.frame.common.exceptions import BusinessException
+from src.frame.dao.base_db import config_object
 from src.frame.dao.db_manager import db
+from src.frame.services.global_config_service import GlobalConfigService
+from src.ui.widgets.config_dialog import open_config
 
 
 class UITaskNodeMapping(BaseTableWidget):
+    batch_delete_label = "从模板移除"
+    batch_delete_prompt = ("确定从当前模板移除选中的 {count} 个节点吗？节点库中的定义会保留。"
+                           "\n若移除起始节点，将清空起点及指向该起点的连线，并停用指向它的重登规则。"
+                           "运行前请重新配置起点。")
+
     def __init__(self, task_tmpl_id: int, start_node_id: int):
         self.node_dao = db.node_dao
         self.task_tmpl_id = task_tmpl_id  # 任务模板ID
@@ -31,47 +39,46 @@ class UITaskNodeMapping(BaseTableWidget):
         ]
 
     def get_edit_metadata(self) -> dict:
-        return {"bind_node_params": EditableField("bind_node_params", "textedit"),
+        return {"node_id": EditableField("node_id", "label"),
+                "name": EditableField("name", "label"),
+                "bind_node_params": EditableField("bind_node_params", "textedit"),
                 "native_node_params": EditableField("native_node_params", "textedit", readonly=True)
                 }
 
-    def after_first_render_table(self, payloads):
-        """
-        初次渲染表格成功后的回调
-        :return:
-        """
-        # 定位行
-        if self.start_node_id:
-            record = self.task_node_mapping_dao.get_by_task_tmpl_id_and_node_id(self.task_tmpl_id, self.start_node_id)
-            if record:
-                for row in range(self.table.rowCount()):
-                    if int(self.table.item(row, 1).text()) == record.get("id"):
-                        self.set_row_background(row, self.start_node_background_color)
-                        break
+    def render_table(self, status, msg, table_data):
+        super().render_table(status, msg, table_data)
+        if not status:
+            return
+        for row, record in enumerate(self.current_page_records):
+            if record["node_id"] == self.start_node_id:
+                self.set_row_background(row, self.start_node_background_color)
+            if record.get("param_error"):
+                item = self.table.item(row, 1)
+                item.setToolTip(record["param_error"])
+                item.setForeground(QColor("#b42318"))
 
     def get_records(self, condition: dict, page=1, page_size=0) -> Tuple[List[dict], int]:
-        nodes = self.node_dao.get_by_task_tmpl_id(self.task_tmpl_id)
+        self.start_node_id = db.task_tmpl_dao.get_by_id(self.task_tmpl_id)["start_node_id"]
+        nodes = self.node_dao.get_by_task_tmpl_id(self.task_tmpl_id, raw=True)
         for node in nodes:
-            node["bind_node_params"] = json.dumps(node.get("bind_node_params"), ensure_ascii=False)
-            node["native_node_params"] = json.dumps(node.get("native_node_params"), ensure_ascii=False)
+            for key in ("pre_node_id", "next_node_id"):
+                if node[key] is None:
+                    node[key] = ""
+            for key, label in (("bind_node_params", "任务参数"), ("native_node_params", "节点参数")):
+                try:
+                    config_object(node[key], label)
+                except BusinessException as exc:
+                    node["param_error"] = exc.error_desc
         return nodes, len(nodes)
 
     def get_add_one_callable(self) -> Callable:
         pass
 
-    def _validate_node_params(self, node_params) -> bool:
-        if node_params:
-            try:
-                node_params = json.loads(node_params)
-                if not isinstance(node_params, dict):
-                    return False
-            except Exception as e:
-                return False
-        return True
-
     def prepare_for_update(self, record_id, update_data) -> bool:
-        if not self._validate_node_params(update_data.get("bind_node_params")):
-            QMessageBox.warning(self, "验证错误", "任务参数格式错误！必须为JSON格式！")
+        try:
+            config_object(update_data.get("bind_node_params"), "任务参数")
+        except BusinessException as exc:
+            QMessageBox.warning(self, "验证错误", exc.error_desc)
             return False
         return True
 
@@ -87,27 +94,31 @@ class UITaskNodeMapping(BaseTableWidget):
     def add_widget_to_toolbar(self) -> List[QWidget]:
         btn_save = QPushButton("设置起始节点")
         btn_save.clicked.connect(self.set_start_node)
-        return [btn_save]
+        preview = QPushButton("预览参数")
+        preview.clicked.connect(self.preview_config)
+        return [btn_save, preview]
+
+    def preview_config(self):
+        selected = self.get_selected_rows()
+        if len(selected) != 1:
+            QMessageBox.warning(self, "预览参数", "请勾选一个已配置的节点")
+            return
+        open_config(self, GlobalConfigService(), template_id=self.task_tmpl_id, node_id=selected[0]["node_id"])
 
     def set_start_node(self):
-        if not self.selected_rows or len(self.selected_rows) != 1:
+        selected = self.get_selected_rows()
+        if len(selected) != 1:
             QMessageBox.warning(self, "提示", "请仅选择一个起始节点！")
-        else:
-            # 清空所有背景色
-            self.clean_all_background()
-            # 更新数据库
-            try:
-                status = self.task_dao.update_start_node_id(self.task_tmpl_id,
-                                                            int(self.get_selected_rows()[0].get("node_id")))
-                if status:
-                    rows_ = list(self.selected_rows)[0]
-                    self.set_row_background(rows_, color=self.start_node_background_color)
-                    QMessageBox.information(self, "提示", "设置起始节点成功！")
-                else:
-                    QMessageBox.warning(self, "提示", "设置起始节点失败！")
-            except Exception as e:
-                QMessageBox.error(self, "提示", f"设置起始节点失败：{str(e)}")
-        # self.task_tmpl_node_mapping_dao.set_start_node(self.task_tmpl_id, self.get_selected_rows()[0].get("id"))
+            return
+        node_id = selected[0]["node_id"]
+        try:
+            self.task_dao.update_start_node_id(self.task_tmpl_id, node_id)
+        except Exception as exc:
+            QMessageBox.warning(self, "提示", f"设置起始节点失败：{exc}")
+            return
+        self.start_node_id = node_id
+        self.async_refresh_table()
+        QMessageBox.information(self, "提示", "设置起始节点成功！")
 
     def prepare_for_add(self, data):
         # 示例：验证必填字段

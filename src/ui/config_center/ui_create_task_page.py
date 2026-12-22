@@ -17,6 +17,8 @@ from src.frame.common.exceptions import ParamError
 from src.frame.common.sys_config import SysConfig
 from src.frame.dao.async_db_task_scheduler import AsyncTaskScheduler
 from src.frame.dao.db_manager import db
+from src.frame.services.global_config_service import GlobalConfigService
+from src.frame.services.batch_service import BatchService
 from src.ui.config_center.ui_task_tmpl import UITaskTmpl
 from src.utils import batch_no_utils
 
@@ -171,7 +173,7 @@ class AutoModePage(BaseTabWidget):
         status = True
         msg = "添加任务批次成功"
         try:
-            self.db.task_batch_dao.batch_add(records)
+            BatchService(self.db).create_legacy_inputs(records)
         except:
             logging.exception(f"添加任务批次失败：")
             msg = "添加任务批次失败"
@@ -209,8 +211,7 @@ class AutoModePage(BaseTabWidget):
         # user_info_location = UserInfoLocation(xlsx_path, sheet_name, username_start_cell, username_end_cell,
         #                                       password_start_cell, password_end_cell)
 
-        datas = self.db.data_dict_dao.get_all()
-        global_config = json.dumps({data.get("key"): data.get("value") for data in datas}, ensure_ascii=False)
+        global_config = json.dumps(GlobalConfigService(self.db).business_values(), ensure_ascii=False)
         user_info = json.dumps({"workbook_addr": xlsx_path, "sheet_name": sheet_name,
                                 "username_start_cell": username_start_cell,
                                 "username_end_cell": username_end_cell,
@@ -244,7 +245,7 @@ class AutoModePage(BaseTabWidget):
         status = True
         msg = "添加任务批次成功"
         try:
-            self.db.task_batch_dao.batch_add(records)
+            BatchService(self.db).create_legacy_inputs(records)
         except:
             logging.exception(f"添加任务批次失败：")
             msg = "添加任务批次失败"
@@ -373,7 +374,7 @@ class SemiModePage(QWidget):
         status = True
         msg = "添加任务批次成功"
         try:
-            self.db.task_batch_dao.batch_add(records)
+            BatchService(self.db).create_legacy_inputs(records)
         except:
             logging.exception(f"添加任务批次失败：")
             msg = "添加任务批次失败"

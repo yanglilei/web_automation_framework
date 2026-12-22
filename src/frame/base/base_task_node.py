@@ -26,7 +26,7 @@ class BaseNode(ABC):
         self.logger = logger  # 带用户标识的日志
         # self.node_result: Optional[NodeResult] = None  # 节点执行结果
         self._task = None  # 关联的调度器，TaskScheduler实例
-        # 遇到需要重登的情况时需要特殊处理：is_success=True，并设置error_msg，此处会去匹配关键词
+        # 可选 outcome 表示调度动作，未设置时沿用旧插件的布尔值和关键词规则。
         self.node_result: Dict[str, Any] = {
             "is_success": False,  # 节点执行是否成功
             "node_name": self.__class__.__name__,  # 节点名称
@@ -54,7 +54,7 @@ class BaseNode(ABC):
         TODO 退出返回的参数需要丰富！不能仅仅是bool，否则外部容易搞懵逼！
         TODO pause by zcy 20250115!
         执行节点逻辑
-        遇到需要重登的情况时，返回True，配合node_result的error_msg，框架中会决定是否重登
+        平台确认登录失效时可抛 SessionExpiredException，异地登录时抛 LoginElsewhereException。
         :return: 是否继续流程。True-继续流程；False-截止流程
         """
         pass
@@ -165,11 +165,15 @@ class BaseNode(ABC):
         """获取上一个执行的节点（便捷API）"""
         if not self._task or len(self._task.executed_nodes) < 1:
             return None
+        if getattr(self._task, "previous_node", None) is not None:
+            return self._task.previous_node
         prev_node_id = self._task.executed_nodes[-1]
         return self._task.nodes.get(prev_node_id)
 
     def get_prev_output(self) -> Any:
         """获取上一个节点的输出（便捷API）"""
+        if self._task and getattr(self._task, "previous_output", None) is not None:
+            return self._task.previous_output
         prev_node = self.get_prev_node()
         return prev_node.node_result.get("output_data") if prev_node else {}
 

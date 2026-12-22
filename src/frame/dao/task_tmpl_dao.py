@@ -1,7 +1,9 @@
 from typing import Dict, List, Optional, Any, Tuple
 
 from src.frame.common.decorator.singleton import singleton
+from src.frame.common.exceptions import BusinessException
 from src.frame.dao.base_db import BaseDB
+from src.frame.dao.task_node_mapping_dao import node_ref, validate_start
 
 
 @singleton
@@ -34,10 +36,12 @@ CREATE INDEX IF NOT EXISTS idx_tb_task_tmpl_business_type ON tb_task_tmpl(busine
         sql = """INSERT INTO tb_task_tmpl (project_id, domain, business_type, name, login_interval,
                                       is_quit_browser_when_finished, start_mode, start_node_id)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)"""
+        if node_ref(task_info.get("start_node_id")) is not None:
+            raise BusinessException("请先创建模板并绑定节点，再设置起始节点")
         params = (task_info["project_id"], task_info["domain"], task_info["business_type"],
                   task_info.get("name").strip() if task_info.get("name") else "",
                   task_info["login_interval"], task_info.get("is_quit_browser_when_finished", 0),
-                  task_info.get("start_mode", 1), task_info.get("start_node_id", None))
+                  task_info.get("start_mode", 1), None)
         with self.get_db_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(sql, params)
@@ -49,6 +53,8 @@ CREATE INDEX IF NOT EXISTS idx_tb_task_tmpl_business_type ON tb_task_tmpl(busine
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)"""
         data_tuples = []
         for data in task_infos:
+            if node_ref(data.get("start_node_id")) is not None:
+                raise BusinessException("导入新模板时请留空起始节点，绑定节点后再设置")
             data_tuple = (
                 data.get("project_id"),  # 必填
                 data.get("domain"),  # 必填
@@ -60,7 +66,7 @@ CREATE INDEX IF NOT EXISTS idx_tb_task_tmpl_business_type ON tb_task_tmpl(busine
                 # 可选字段：不传则用默认值1
                 data.get("start_mode", 1),
                 # 可选字段：不传则用默认值None
-                data.get("start_node_id")
+                None
             )
             data_tuples.append(data_tuple)
 
@@ -81,10 +87,7 @@ CREATE INDEX IF NOT EXISTS idx_tb_task_tmpl_business_type ON tb_task_tmpl(busine
         :param start_node_id: 选中的首个节点ID
         :return: 操作结果True/False
         """
-        sql = "UPDATE tb_task_tmpl SET start_node_id = ? , update_time = datetime('now', 'localtime')  WHERE id = ?"
-        with self.get_db_connection() as conn:
-            conn.execute(sql, (start_node_id, task_tmpl_id))
-        return True
+        return self.update_by_id(task_tmpl_id, {"start_node_id": start_node_id})
 
     def get_by_id(self, task_tmpl_id: int) -> Optional[Dict[str, Any]]:
         sql = "SELECT * FROM tb_task_tmpl WHERE id = ?"
@@ -94,7 +97,7 @@ CREATE INDEX IF NOT EXISTS idx_tb_task_tmpl_business_type ON tb_task_tmpl(busine
 
     def get_by_project_id(self, project_id: int) -> List[Dict[str, Any]]:
         sql = "SELECT * FROM tb_task_tmpl WHERE project_id = ?"
-        with self.get_db_connection as conn:
+        with self.get_db_connection() as conn:
             rows = conn.execute(sql, (project_id,)).fetchall()
             return [self.dict_from_row(row) for row in rows]
 
@@ -197,53 +200,35 @@ CREATE INDEX IF NOT EXISTS idx_tb_task_tmpl_business_type ON tb_task_tmpl(busine
         # }
 
     def delete_by_id(self, task_tmpl_id: str) -> bool:
-        sql = """DELETE FROM tb_task_tmpl WHERE id = ?"""
-        with self.get_db_connection() as conn:
-            conn.execute(sql, (task_tmpl_id,))
-        return True
+        return self.delete_by_ids([task_tmpl_id])
 
     def delete_by_ids(self, task_tmpl_ids: List[int]):
-        with self.get_db_connection() as conn:
-            task_tmpl_ids_placeholders = ','.join(['?'] * len(task_tmpl_ids))
-            sql = """DELETE FROM tb_task_tmpl WHERE id IN (%s)""" % task_tmpl_ids_placeholders
-            conn.execute(sql, task_tmpl_ids)
-            sql = """delete from tb_task_tmpl_config where task_tmpl_id in (%s)""" % task_tmpl_ids_placeholders
-            conn.execute(sql, task_tmpl_ids)
-            sql = """delete from tb_task_tmpl_node_mapping where task_tmpl_id in (%s)""" % task_tmpl_ids_placeholders
-            conn.execute(sql, task_tmpl_ids)
+        if not task_tmpl_ids:
+            return True
+        placeholders = ",".join("?" for _ in task_tmpl_ids)
+        with self.get_db_connection(write=True) as conn:
+            used = conn.execute(f"""SELECT task_tmpl_id FROM tb_task_batch
+                WHERE task_tmpl_id IN ({placeholders}) LIMIT 1""", task_tmpl_ids).fetchone()
+            if used:
+                raise BusinessException(f"模板 {used[0]} 存在关联批次，未删除任何模板。请改为停用")
+            conn.execute(f"DELETE FROM tb_task_tmpl WHERE id IN ({placeholders})", task_tmpl_ids)
+        return True
 
     def update_by_id(self, task_tmpl_id: str, update_info: Dict[str, Any]) -> bool:
-        """
-        通用任务模板更新方法【推荐】：支持更新任意字段（主键id除外）
-        :param task_tmpl_id: 任务模板主键ID（必传，不可修改）
-        :param update_info: 待更新字段字典，支持：domain/business_type/name/login_interval/is_quit_browser_when_finished/start_node_id
-        :return: 操作结果 True/False
-        """
-        # 1. 安全校验：禁止修改主键ID
-        if "id" in update_info:
-            raise ValueError("任务模板主键ID不可修改！")
-        # 2. 组装更新SQL
-        update_fields = []
-        params = []
-        for field, value in update_info.items():
-            update_fields.append(f"{field} = ?")
-            params.append(value)
-
-        if update_fields:
-            update_fields.append("update_time = datetime('now', 'localtime')")
-
-        # if not update_info.get("project_name"):
-        #     update_fields.append("project_name = ?")
-        #     # TODO 待完成！
-        #     name = ProjectDAO().get_by_id(update_info.get("project_id")).get("name")
-        #     params.append(name)
-        # 3. 拼接主键条件
-        params.append(task_tmpl_id)
-        sql = f"UPDATE tb_task_tmpl SET {','.join(update_fields)} WHERE id = ?"
-        # 4. 执行更新（自动触发外键校验：start_node_id必须存在）
-        with self.get_db_connection() as conn:
-            conn.execute(sql, params)
-            return True
+        allowed = {"project_id", "domain", "business_type", "name", "login_interval",
+                   "is_quit_browser_when_finished", "start_node_id", "status", "start_mode"}
+        if not update_info or not update_info.keys() <= allowed:
+            raise BusinessException("模板修改字段无效")
+        fields = dict(update_info)
+        with self.get_db_connection(write=True) as conn:
+            if "start_node_id" in fields:
+                fields["start_node_id"] = validate_start(conn, task_tmpl_id, fields["start_node_id"])
+            assignments = ", ".join(f"{key}=?" for key in fields)
+            cursor = conn.execute(f"""UPDATE tb_task_tmpl SET {assignments},
+                update_time=datetime('now','localtime') WHERE id=?""", (*fields.values(), task_tmpl_id))
+            if not cursor.rowcount:
+                raise BusinessException("模板已不存在，请刷新后再试")
+        return True
 
     def update_task_basic_info(self, task_tmpl_id: str, task_name: str = None, business_type: str = None) -> bool:
         """

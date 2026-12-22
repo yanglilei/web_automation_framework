@@ -6,7 +6,7 @@ from typing import Any, Dict, Tuple, Optional
 
 from src.frame.base.base_task_node import BasePYNode
 from src.frame.common.constants import NodeState
-from src.frame.common.exceptions import SessionExpiredException
+from src.frame.common.exceptions import LoginElsewhereException, SessionExpiredException
 from src.frame.common.user_manager import IUserManager
 
 
@@ -21,6 +21,8 @@ class BaseMonitorCourseTaskNode(BasePYNode):
                  user_config: Tuple, logger):
         # 终止标志，通过设置该标志位，可中断轮询循环
         self.terminate_event = asyncio.Event()
+        self._wake_event = asyncio.Event()
+        self._hot_reload_prepared = False
         # 轮询间隔（秒）
         self.poll_interval: Optional[int] = None
         # 最大轮询次数（-1为无限轮询）
@@ -48,10 +50,12 @@ class BaseMonitorCourseTaskNode(BasePYNode):
         if self.state == NodeState.RUNNING:
             self.logger.info(f"课程[{self.course_name}]已暂停监视！")
             self.state = NodeState.PAUSED
+            self._wake_event.set()
 
     def resume(self, reason="") -> None:
         if self.state == NodeState.PAUSED:
             self.state = NodeState.RUNNING
+            self._wake_event.set()
             self.logger.info(f"课程[{self.course_name}]已恢复监视！")
 
     def terminate(self, reason: str, is_terminate_task=False):
@@ -61,11 +65,16 @@ class BaseMonitorCourseTaskNode(BasePYNode):
         :param reason: 停止原因
         :param is_terminate_task: 收到terminate信号的时候是否终止整个任务，即设置execute方法的返回值。True-终止任务；False-不终止
         """
-        if not self.terminate_event.is_set():
+        if not self.terminate_event.is_set() or is_terminate_task:
             self.logger.info(f"收到监控停止信号，准备优雅退出轮询，退出原因：{reason}")
             self.terminate_event.set()
             self.stop_reason = reason
             self.execute_result = not is_terminate_task
+            self._wake_event.set()
+
+    def wake_for_hot_reload(self):
+        """Wake the polling delay without treating a version update as course completion."""
+        self._wake_event.set()
 
     async def execute(self, context: Dict) -> bool:
         """
@@ -74,8 +83,10 @@ class BaseMonitorCourseTaskNode(BasePYNode):
         """
         self.logger.info(f"===== 启动【课程监控】流程 =====")
         try:
-            self.state = NodeState.RUNNING
+            self.state = NodeState.PAUSED if self._task and self._task.pause_requested else NodeState.RUNNING
             self.poll_count = 0
+            self.execute_result = True
+            self._hot_reload_prepared = False
             # 1.重置节点结果
             self.reset_node_result()
             # 2.处理上一步的输出数据
@@ -88,28 +99,28 @@ class BaseMonitorCourseTaskNode(BasePYNode):
                 return self.execute_result
             # 4.循环执行“当前课程完成+下一课切换”
             await self.monitor_current_course_until_finished()
+            if self._hot_reload_prepared:
+                return True
             # 5.监控正常退出，封装结果
             self._pack_result()
             self.logger.info(f"===== 【课程监控】正常退出：{self.stop_reason} =====")
-        except SessionExpiredException as e:
-            self.node_result["is_success"] = False
-            # 外部框架会和relogin_config.relogin_trigger_errors配置的消息对比对，判断是否需要重新登录
-            self.node_result["error_msg"] = f"===== 用户【{self.username_showed}】【课程监控】异常退出：{str(e)}"
-            self.logger.info(self.node_result["error_msg"])
-            self.user_manager.update_learning_status(self.username, f"课程监控异常退出：{self.node_result['error_msg']}")
-            self.execute_result = False
+        except (SessionExpiredException, LoginElsewhereException):
+            raise
         except Exception as e:
             self.node_result["is_success"] = False
             self.node_result["error_msg"] = f"【课程监控】异常退出：{str(e)}"
             self.logger.exception(f"【课程监控】异常退出：")
             self.execute_result = False
-            self.user_manager.update_learning_status(self.username, "课程监控异常退出")
+            self.node_result["outcome"] = "failed"
+            if self.user_mode == 1:
+                self.user_manager.update_learning_status(self.username, "课程监控异常退出")
 
         return self.execute_result
 
     async def clean_up(self):
         # 重置中断标识
         self.terminate_event.clear()
+        self._wake_event.clear()
         # 设置运行状态
         self.state = NodeState.READY
         # 设置当前课程名称
@@ -126,10 +137,19 @@ class BaseMonitorCourseTaskNode(BasePYNode):
         # self.logger.info(f"开始监控课程[{self.course_name}]任务点完成状态")
         # 监控课程前置准备，如初始化变量等
         await self.prepare_before_poll_monitor_course()
+        wait_before_poll = False
         while not self.terminate_event.is_set():
             # 出现暂停，则等待
-            if self.state == NodeState.PAUSED:
-                await asyncio.sleep(1)
+            if self.state == NodeState.PAUSED or (self._task and self._task.pause_requested):
+                await self._wait_for_wake(1)
+                continue
+            # A successful handoff is decided after an entire poll and before another one.
+            if self._task and self._task.prepare_hot_reload(self):
+                self._hot_reload_prepared = True
+                return
+            if wait_before_poll:
+                await self._wait_for_wake(self.poll_interval)
+                wait_before_poll = False
                 continue
             # 执行单次任务点监控（如弹窗处理、进度恢复等，通用逻辑）
             await self.single_poll_monitor()
@@ -138,12 +158,18 @@ class BaseMonitorCourseTaskNode(BasePYNode):
             if self.max_poll_times != -1 and self.poll_count >= self.max_poll_times:
                 self.stop_reason = f"达到最大课程切换次数（{self.max_poll_times}次）"
                 break
-            # 轮询间隔
-            # await self.terminate_event.wait(timeout=self.poll_interval)
-            await asyncio.sleep(self.poll_interval)
+            wait_before_poll = True
 
         # 传递输出数据
         self.send_node_output()
+
+    async def _wait_for_wake(self, timeout):
+        try:
+            await asyncio.wait_for(self._wake_event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            self._wake_event.clear()
 
     async def handle_prev_output(self, prev_output: Dict[str, Any]):
         """

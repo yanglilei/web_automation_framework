@@ -1,17 +1,29 @@
 from typing import List, Tuple, Dict, Callable
 
-from PyQt5.QtWidgets import QMessageBox
+from PyQt5.QtWidgets import QMessageBox, QPushButton
 
 from src.frame.base.ui.base_table_widget import BaseTableWidget, EditableField, BaseAsyncImportWorker, TableHeader, \
     QueryField
 from src.frame.dao.db_manager import db
+from src.frame.services.global_config_service import GlobalConfigService
+from src.ui.widgets.config_dialog import open_config
 
 
 class DataDictPage(BaseTableWidget):
 
     def __init__(self):
         self.dao = db.data_dict_dao
+        self.service = GlobalConfigService(db)
         super().__init__(is_need_search=True)
+
+    def add_widget_to_toolbar(self):
+        button = QPushButton("全局参数表单")
+        button.clicked.connect(self.edit_settings)
+        return [button]
+
+    def edit_settings(self):
+        if open_config(self, self.service):
+            self.async_refresh_table()
 
     def get_headers(self) -> List[TableHeader]:
         return [
@@ -25,20 +37,21 @@ class DataDictPage(BaseTableWidget):
         ]
 
     def get_records(self, condition: dict, page=1, page_size=0) -> Tuple[List[dict], int]:
-        if page_size > 0:
-            return self.dao.get_page_data(page, page_size, condition.get("key"))
-        else:
-            records = self.dao.get_all()
-            return records, len(records)
+        records, count = self.dao.business_page(page, page_size, condition.get("key"))
+        for row in records:
+            field = self.service.registry.get(row["key"])
+            if field:
+                row["name"] = field.label
+        return records, count
 
     def get_update_callable(self) -> Callable:
-        return self.dao.update_by_id
+        return self.service.update_by_id
 
     def get_delete_data_callable(self) -> Callable:
         return self.dao.delete_by_ids
 
     def get_add_one_callable(self) -> Callable:
-        return self.dao.add_one
+        return self.service.add_one
 
     def _is_empty(self, val):
         return True if val is None or not str(val).strip() else False

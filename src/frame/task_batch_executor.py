@@ -14,9 +14,9 @@ from src.frame.common.qt_log_redirector import qt_logger
 from src.frame.common.user_manager import UserManager, UserInfoLocation
 from src.frame.dao.db_manager import db
 from src.frame.dto.driver_config import DriverConfigFormatter, DriverConfig
-from src.frame.hot_reload_manager import NodeHotReloadManager
 from src.frame.task import Task
 from src.frame.task_scheduler import TaskScheduler
+from src.frame.services.user_import_service import UserDataChanged, account_digest, check_before_start
 from src.utils import basic
 
 
@@ -34,11 +34,6 @@ class TaskBatchExecutor(QThread):
         self.task_batches_config: List[dict] = task_batches_config  # 任务批次配置
         self.action_id = task_batches_config[0].get("batch_info").get("action_id")  # 动作ID，每次执行唯一
         self.task_scheduler = TaskScheduler(logger)  # 任务调度器
-        ###
-        ### 热加载器依然作为单例存在，热加载器中注册任务调度器，用于热加载！
-        ### 任务调度器废除单例模式！一个线程一个任务调度器，避免跨线程的协程共用！
-        ###
-        self.hot_reload_manager = NodeHotReloadManager(logger)
         self.db = db  # 数据库管理器
         self._unfinished_batches = set(self.batch_nos)
         self.releases = {number: BatchRelease() for number in self.batch_nos}
@@ -70,6 +65,9 @@ class TaskBatchExecutor(QThread):
             except asyncio.CancelledError:
                 status = 3
                 self.logger.info(f"批次 {number} 已取消")
+            except UserDataChanged as exc:
+                status = 0
+                self.logger.error(f"批次 {number} 未开始执行：{exc}")
             except Exception:
                 self.logger.exception(f"批次 {number} 执行异常")
 
@@ -108,7 +106,12 @@ class TaskBatchExecutor(QThread):
         number = info["batch_no"]
         self.web_driver_manager_holder[number] = WebDriverManager(self.logger)
         if info["user_mode"] in (1, 2):
+            expected = config.get("user_range_signature")
+            if info["user_mode"] == 1 and expected:
+                check_before_start(info["user_info"], expected)
             users, user_manager = self._format_user_info(info["user_mode"], info.get("user_info", {}))
+            if info["user_mode"] == 1 and expected and account_digest(u[0] for u in users) != expected:
+                raise UserDataChanged("Excel 用户范围已变化，请重新确认批次")
             calls = [(self.execute_single_user_task, (user_manager, user, config, self.logger))
                      for user in users if user]
             self.db.task_batch_dao.update_by_batch_no(number, {"total_user": len(calls), "execute_status": 1})
@@ -169,8 +172,6 @@ class TaskBatchExecutor(QThread):
             task = Task(driver, user_config, task_batch_config, logger, user_manager)
             # 提交任务
             self.task_scheduler.submit_task(task)
-            # 注册任务到热加载器中，热加载器负责回调任务调度器的热加载方法！pause by zcy! 20260127!
-            self._register_hot_reload(task)
             # 启动任务
             task_success = await self.task_scheduler.start_task(task.task_uuid)
         except Exception as e:
@@ -184,27 +185,6 @@ class TaskBatchExecutor(QThread):
             # # 发送任务完成信号
             # self.user_task_finished_signal.emit(username, task_success)
         return username, task_success
-
-    def _register_hot_reload(self, task: Task):
-        for node in task.nodes.values():
-            node_cfg = node.node_config
-            if node_cfg.get("node_params", {}).get("is_support_hot_reload"):
-                # 添加到热加载节点列表
-                # 在create_node_instance方法中component_path被修改了，所以这里需要重新获取
-                component_path = node_cfg.get("component_path")
-                # 需要热加载的组件，添加到看门狗.
-                self.hot_reload_manager.watch_node_file(
-                    node_identifier=node_cfg.get("node_id"),
-                    node_file_path=component_path,
-                    reload_callback=self._task_reload_callback
-                )
-
-    def _task_reload_callback(self, component_path: str):
-        """文件变更回调：中断旧任务+重启新任务"""
-        self.logger.info(f"开始执行热更新，组件路径：{component_path}")
-        for task in self.task_scheduler.tasks.values():
-            task.hot_reload(component_path)
-        self.logger.info(f"结束热更新，组件路径：{component_path}")
 
     async def execute_no_user_task(self, task_batch_config: dict, logger):
         """执行单个用户任务（Driver外部创建+重登后从头执行）"""

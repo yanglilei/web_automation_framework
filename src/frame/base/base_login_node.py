@@ -24,6 +24,7 @@ class BaseLoginTaskNode(BasePYNode):
 
     async def execute(self, context: Dict) -> bool:
         self.state = NodeState.RUNNING
+        self.reset_node_result()
         try:
             ret = await self.login()
         except Exception as e:
@@ -32,6 +33,7 @@ class BaseLoginTaskNode(BasePYNode):
             self.logger.exception("登录异常：")
             self.node_result["is_success"] = False
             self.node_result["error_msg"] = f"登录异常：{str(e)}"
+            self.node_result["outcome"] = "failed"
             return False
         else:
             if not ret[0]:
@@ -41,6 +43,7 @@ class BaseLoginTaskNode(BasePYNode):
                 self.logger.error(f"用户【{self.username_showed}】登录失败：{ret[1]}")
                 self.node_result["is_success"] = False
                 self.node_result["error_msg"] = f"{ret[1]}"
+                self.node_result["outcome"] = "failed"
                 return False
             else:
                 self.logger.info(f"登录成功！")
@@ -65,8 +68,8 @@ class BaseLoginTaskNode(BasePYNode):
             return False, "密码为空"
 
         # 关闭其他页面，重登的时候清除掉其余的窗口
-        if len(self.get_windows()) > 0:
-            await self.close_other_windows(self.get_latest_window())
+        login_page = self.get_latest_window() or await self.context.new_page()
+        await self.close_other_windows(login_page)
 
         # 加载页面
         await self.load_url(self.login_url, 30, "networkidle")

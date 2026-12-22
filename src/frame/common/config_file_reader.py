@@ -1,5 +1,6 @@
 from configparser import RawConfigParser
 from pathlib import Path
+import sys
 
 
 def search_config_file(cur_dir: Path, config_file_parent_dir, config_file_name, recursive_count=8) -> Path:
@@ -16,7 +17,9 @@ class ConfigFileReader:
     config_file_name = "config.ini"
     file_encode = "utf-8-sig"
     config_parser = RawConfigParser()
-    config_file_full_path = search_config_file(Path.cwd(), "conf", config_file_name)
+    config_file_full_path = (Path(sys.executable).parent / "conf" / config_file_name
+                             if getattr(sys, "frozen", False)
+                             else search_config_file(Path.cwd(), "conf", config_file_name))
     config_parser.read(config_file_full_path, encoding=file_encode)
 
     @staticmethod

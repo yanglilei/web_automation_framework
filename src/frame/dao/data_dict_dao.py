@@ -1,7 +1,7 @@
-import math
 from typing import Dict, Any, Optional, List, Tuple
 
 from src.frame.common.exceptions import BusinessException
+from src.frame.config.config_registry import SYSTEM_KEYS, is_system_key
 from src.frame.dao.base_db import BaseDB
 
 
@@ -13,7 +13,7 @@ class DataDictDAO(BaseDB):
         -- 数据字典主表
         CREATE TABLE IF NOT EXISTS tb_data_dict (    
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            key TEXT NOT NULL,
+            key TEXT NOT NULL UNIQUE,
             value TEXT DEFAULT '',
             name TEXT NOT NULL,
             remark TEXT DEFAULT NULL,
@@ -22,19 +22,20 @@ class DataDictDAO(BaseDB):
         );"""
         return sql.strip()
 
-    def add_one(self, data_dict_info: Dict[str, Any]) -> int | None:
-        sql = """INSERT INTO tb_data_dict (key, value, name, remark) VALUES (?, ?, ?, ?)"""
-        params = (
-        data_dict_info["key"], data_dict_info["value"], data_dict_info["name"], data_dict_info.get("remark", None))
-        try:
-            with self.get_db_connection() as conn:
-                cursor = conn.cursor()
-                cursor.execute(sql, params)
-                new_data_dict_id = cursor.lastrowid  # ✅ 获取最新生成的自增ID
-            return new_data_dict_id  # ✅ 返回自增主键
-        except Exception as e:
-            self.logger.error(f"新增数据字典失败：{str(e)}")
-            return None
+    @staticmethod
+    def _key(value):
+        if not isinstance(value, str) or not value.strip():
+            raise BusinessException("参数关键字不能为空")
+        return value.strip()
+
+    def add_one(self, data_dict_info: Dict[str, Any]) -> int:
+        key = self._key(data_dict_info["key"])
+        with self.get_db_connection(write=True) as conn:
+            if conn.execute("SELECT 1 FROM tb_data_dict WHERE key=?", (key,)).fetchone():
+                raise BusinessException("该关键字已存在！")
+            return conn.execute("INSERT INTO tb_data_dict (key,value,name,remark) VALUES (?,?,?,?)",
+                                (key, data_dict_info["value"], data_dict_info["name"],
+                                 data_dict_info.get("remark"))).lastrowid
 
     def update_by_key(self, key: str, value: str):
         if not key:
@@ -49,33 +50,7 @@ class DataDictDAO(BaseDB):
             return False
 
     def update_data_dict(self, data_dict_id: str, update_info: Dict[str, Any]) -> bool:
-        """
-        通用数据字典更新方法【推荐】：支持更新任意字段（主键id除外）
-        :param data_dict_id: 数据字典主键ID（必传，不可修改）
-        :param update_info: 待更新字段字典，支持：key/value/name/remark
-        :return: 操作结果 True/False
-        """
-        # 1. 安全校验：禁止修改主键ID
-        if "id" in update_info:
-            raise ValueError("数据字典主键ID不可修改！")
-        # 2. 组装更新SQL
-        update_fields = []
-        params = []
-        for field, value in update_info.items():
-            update_fields.append(f"{field} = ?")
-            params.append(value)
-
-        # 3. 拼接主键条件
-        params.append(data_dict_id)
-        sql = f"UPDATE tb_data_dict SET {','.join(update_fields)} WHERE id = ?"
-        # 4. 执行更新
-        try:
-            with self.get_db_connection() as conn:
-                conn.execute(sql, params)
-                return True
-        except Exception as e:
-            self.logger.exception(f"更新任务失败 | 任务编号：{data_dict_id}")
-            return False
+        return self.update_by_id(data_dict_id, update_info)
 
     def get_by_id(self, data_dict_id: str):
         sql = """SELECT * FROM tb_data_dict WHERE id = ?"""
@@ -83,39 +58,22 @@ class DataDictDAO(BaseDB):
             row = conn.execute(sql, (data_dict_id,)).fetchone()
             return self.dict_from_row(row)
 
-    def update_by_id(self, project_id: str, update_info: Dict[str, Any]):
-        """
-        通用项目更新方法【推荐】：支持更新任意字段（主键id除外）
-        :param project_id: 项目主键ID（必传，不可修改）
-        :param update_info: 待更新字段字典，支持：name/remark
-        :return: 操作结果 True/False
-        """
-        # 1. 安全校验：禁止修改主键ID
-        if "id" in update_info:
-            raise ValueError("主键ID不可修改！")
-
-        record = self.get_by_id(project_id)
-        if not record:
-            raise BusinessException("记录不存在！")
-
-        if record.get("key") != update_info.get("key") and self.get_by_key(update_info.get("key")):
-            raise BusinessException("该关键字已存在！")
-
-        # 2. 过滤空字段，组装更新SQL
-        update_fields = []
-        params = []
-        for field, value in update_info.items():
-            update_fields.append(f"{field} = ?")
-            params.append(value)
-
-        if update_fields:
-            update_fields.append("update_time = datetime('now', 'localtime')")
-        # 3. 拼接主键条件
-        params.append(project_id)
-        sql = f"UPDATE tb_data_dict SET {','.join(update_fields)} WHERE id = ?"
-        # 4. 执行更新
-        with self.get_db_connection() as conn:
-            conn.execute(sql, params)
+    def update_by_id(self, project_id: str, update_info: Dict[str, Any]) -> bool:
+        if not update_info or not update_info.keys() <= {"name", "remark", "value", "key"}:
+            raise BusinessException("全局参数修改字段无效")
+        fields = dict(update_info)
+        with self.get_db_connection(write=True) as conn:
+            if "key" in fields:
+                fields["key"] = self._key(fields["key"])
+                if conn.execute("SELECT 1 FROM tb_data_dict WHERE key=? AND id<>?",
+                                (fields["key"], project_id)).fetchone():
+                    raise BusinessException("该关键字已存在！")
+            assignments = ", ".join(f"{key}=?" for key in fields)
+            result = conn.execute(f"""UPDATE tb_data_dict SET {assignments},
+                update_time=datetime('now','localtime') WHERE id=?""", (*fields.values(), project_id))
+            if not result.rowcount:
+                raise BusinessException("记录不存在！")
+        return True
 
     def get_by_key(self, key: str) -> Optional[Dict[str, Any]]:
         sql = "SELECT * FROM tb_data_dict WHERE key = ?"
@@ -201,8 +159,26 @@ class DataDictDAO(BaseDB):
         # 标准化返回格式（和TaskDAO完全一致，UI调用零适配成本）
         return dict_list, total_count
 
-    def delete_by_ids(self, data_dict_ids: List[int]):
+    def business_page(self, page, size, keyword=None):
+        params = sorted(SYSTEM_KEYS)
+        where = " WHERE lower(trim(key)) NOT IN (" + ",".join("?" for _ in params) + ")"
+        if keyword and keyword.strip():
+            where += " AND key LIKE ?"
+            params.append(f"%{keyword.strip()}%")
         with self.get_db_connection() as conn:
+            count = conn.execute("SELECT COUNT(*) FROM tb_data_dict" + where, params).fetchone()[0]
+            sql = "SELECT * FROM tb_data_dict" + where + " ORDER BY id DESC"
+            if size > 0:
+                sql += " LIMIT ? OFFSET ?"
+                params.extend((size, (max(1, page) - 1) * size))
+            return [dict(row) for row in conn.execute(sql, params)], count
+
+    def delete_by_ids(self, data_dict_ids: List[int]):
+        with self.get_db_connection(write=True) as conn:
             data_dict_ids_placeholders = ','.join(['?'] * len(data_dict_ids))
+            rows = conn.execute(f"SELECT key FROM tb_data_dict WHERE id IN ({data_dict_ids_placeholders})",
+                                data_dict_ids)
+            if any(is_system_key(row[0]) for row in rows):
+                raise BusinessException("系统内部状态不可删除")
             sql = """DELETE FROM tb_data_dict WHERE id IN (%s)""" % data_dict_ids_placeholders
             conn.execute(sql, data_dict_ids)

@@ -1,10 +1,9 @@
-import json
 from typing import Dict, List, Optional, Any, Tuple
 
 from src.frame.common.decorator.singleton import singleton
 from src.frame.common.exceptions import BusinessException
-from src.frame.dao.base_db import BaseDB
-from src.frame.dao.task_node_mapping_dao import TaskTmplNodeMappingDAO
+from src.frame.dao.base_db import BaseDB, config_object
+from src.frame.dao.task_node_mapping_dao import mapping_rows, validate_links
 
 
 @singleton
@@ -39,7 +38,7 @@ CREATE INDEX IF NOT EXISTS idx_tb_node_status ON tb_node(status); -- 新增状�
         sql = """INSERT INTO tb_node (code, name, component_path, type, description, node_params)
                  VALUES (?, ?, ?, ?, ?, ?)"""
         params = (node_info["code"], node_info["name"], node_info["component_path"], node_info["type"],
-                  node_info.get("description", ""), node_info.get("node_params", "{}"))
+                  node_info.get("description", ""), self.json_serialize(config_object(node_info.get("node_params"), "节点参数")))
         with self.get_db_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(sql, params)
@@ -51,31 +50,14 @@ CREATE INDEX IF NOT EXISTS idx_tb_node_status ON tb_node(status); -- 新增状�
         with self.get_db_connection() as conn:
             row = conn.execute(sql, (node_id,)).fetchone()
             node = self.dict_from_row(row)
-            if node: node["node_params"] = self.json_deserialize(node["node_params"])
+            if node: node["node_params"] = config_object(node["node_params"], f"节点 {node['id']} 参数")
         return node
 
-    def get_by_task_tmpl_id(self, task_tmpl_id: int):
-        sql = """
-SELECT t2.id, t1.id as node_id, t1.code, t1.name, t1.component_path, t1.type, t1.description, t1.node_params as native_node_params, t1.status, 
-t2.task_tmpl_id, t2.node_id, t2.pre_node_id, t2.next_node_id, t2.node_params as bind_node_params 
-FROM tb_node t1 
-LEFT JOIN tb_task_tmpl_node_mapping t2 ON t1.id = t2.node_id
-WHERE t2.task_tmpl_id = ?
-"""
+    def get_by_task_tmpl_id(self, task_tmpl_id: int, *, raw=False):
         with self.get_db_connection() as conn:
-            rows = conn.execute(sql, (task_tmpl_id,)).fetchall()
-        # 数据二次加工：JSON字符串反序列化为字典 + 字段整合（UI直接使用）
-        result_list = []
-        for row in rows:
-            row_dict = self.dict_from_row(row)  # 转为字典（复用BaseDB的方法）
-            # JSON反序列化（绑定参数+节点原生参数）
-            row_dict["bind_node_params"] = json.loads(row_dict["bind_node_params"]) if row_dict[
-                "bind_node_params"] else {}
-            row_dict["native_node_params"] = json.loads(row_dict["native_node_params"]) if row_dict[
-                "native_node_params"] else {}
-            row_dict["node_params"] = {**row_dict["native_node_params"], **row_dict["bind_node_params"]}
-            result_list.append(row_dict)
-        return result_list
+            if raw:
+                return mapping_rows(conn, task_tmpl_id)
+            return validate_links(conn, task_tmpl_id)
 
     def get_list(self, node_type: Optional[str] = None) -> List[Dict[str, Any]]:
         sql = "SELECT * FROM tb_node"
@@ -84,7 +66,7 @@ WHERE t2.task_tmpl_id = ?
         with self.get_db_connection() as conn:
             rows = conn.execute(sql, params).fetchall()
         node_list = [self.dict_from_row(row) for row in rows]
-        for node in node_list: node["node_params"] = self.json_deserialize(node["node_params"])
+        for node in node_list: node["node_params"] = config_object(node["node_params"], f"节点 {node['id']} 参数")
         return node_list
 
     def get_by_code(self, code: str) -> Optional[Dict[str, Any]]:
@@ -92,78 +74,44 @@ WHERE t2.task_tmpl_id = ?
         with self.get_db_connection() as conn:
             row = conn.execute(sql, (code,)).fetchone()
             node = self.dict_from_row(row)
-            if node: node["node_params"] = self.json_deserialize(node["node_params"])
+            if node: node["node_params"] = config_object(node["node_params"], f"节点 {node['id']} 参数")
         return node
 
     def delete_node(self, node_id: str) -> bool:
-        """删除节点时，先检查该节点是否被任务引用，如果被引用则不允许删除"""
-        if TaskTmplNodeMappingDAO(self.logger).get_by_node_id(node_id):
-            self.logger.error(f"删除节点失败 | 节点编号：{node_id} 正在被任务引用，请先解除引用关系")
-            return False
-
-        sql = """DELETE FROM tb_node WHERE id = ?"""
-        try:
-            with self.get_db_connection() as conn:
-                conn.execute(sql, (node_id,))
-            return True
-        except:
-            self.logger.exception(f"删除节点失败 | 节点编号：{node_id}")
-            return False
+        return self.delete_by_ids([node_id])
 
     def update_by_id(self, node_id: str, update_info: Dict[str, Any]) -> bool:
-        """
-        通用节点更新方法【推荐】：支持更新任意字段（主键id除外）
-        :param node_id: 节点主键ID（必传，不可修改）
-        :param update_info: 待更新字段字典，支持：name/type/component_path/description/node_params/status
-        :return: 操作结果 True/False
-        """
-        # 1. 安全校验：禁止修改主键ID
-        if "id" in update_info:
-            raise ValueError("节点主键ID不可修改！")
-
-        record = self.get_by_id(node_id)
-        if not record:
-            raise BusinessException(f"更新节点失败 | 节点编号：{node_id} 不存在")
-
-        if update_info.get("code") != record.get("code") and self.get_by_code(update_info["code"]):
-            raise BusinessException(f"更新节点失败 | 节点编号：{update_info['code']} 已存在")
-
-        # 2. 过滤空字段，组装更新SQL
-        update_fields = []
-        params = []
-        for field, value in update_info.items():
-            # JSON字段自动序列化：node_params → 字典转JSON字符串
-            if field == "node_params" and isinstance(value, dict):
-                value = self.json_serialize(value)
-            update_fields.append(f"{field} = ?")
-            params.append(value)
-        # 3. 拼接主键条件
-        params.append(node_id)
-        sql = f"UPDATE tb_node SET {','.join(update_fields)} WHERE id = ?"
-        # 4. 执行更新
-        try:
-            with self.get_db_connection() as conn:
-                conn.execute(sql, params)
-            return True
-        except:
-            self.logger.exception(f"更新节点失败 | 节点编号：{node_id}")
-            return False
+        allowed = {"name", "code", "type", "component_path", "description", "node_params", "status"}
+        if not update_info or not update_info.keys() <= allowed:
+            raise BusinessException("节点修改字段无效")
+        fields = dict(update_info)
+        if "node_params" in fields:
+            fields["node_params"] = self.json_serialize(config_object(fields["node_params"], "节点参数"))
+        with self.get_db_connection(write=True) as conn:
+            assignments = ", ".join(f"{key}=?" for key in fields)
+            result = conn.execute(f"""UPDATE tb_node SET {assignments},
+                update_time=datetime('now','localtime') WHERE id=?""", (*fields.values(), node_id))
+            if not result.rowcount:
+                raise BusinessException(f"节点 {node_id} 不存在")
+            if "node_params" in fields:
+                for row in conn.execute("SELECT task_tmpl_id FROM tb_task_tmpl_node_mapping WHERE node_id=?",
+                                        (node_id,)):
+                    validate_links(conn, row[0], edited={int(node_id)})
+        return True
 
     def delete_by_ids(self, node_ids: List[int]):
-        with self.get_db_connection() as conn:
-            node_ids_placeholders = ','.join(['?'] * len(node_ids))
-            sql = """select * from tb_task_tmpl_node_mapping where node_id in (%s) or pre_node_id in (%s) or next_node_id in (%s)""" % (
-            node_ids_placeholders, node_ids_placeholders, node_ids_placeholders)
-            params = []
-            params.extend(node_ids)
-            params.extend(node_ids)
-            params.extend(node_ids)
-            rows = conn.execute(sql, params).fetchall()
-            node_list = [self.dict_from_row(row) for row in rows]
-            if any([len(node) > 0 for node in node_list]):
-                raise BusinessException(f"节点ID={node_ids} 正在被任务引用，请先解除引用关系")
-            sql = """DELETE FROM tb_node WHERE id IN (%s)""" % node_ids_placeholders
-            conn.execute(sql, node_ids)
+        if not node_ids:
+            return True
+        with self.get_db_connection(write=True) as conn:
+            marks = ",".join("?" for _ in node_ids)
+            used = conn.execute(f"""SELECT task_tmpl_id FROM tb_task_tmpl_node_mapping
+                WHERE node_id IN ({marks}) OR pre_node_id IN ({marks}) OR next_node_id IN ({marks})
+                UNION ALL SELECT id FROM tb_task_tmpl WHERE start_node_id IN ({marks}) LIMIT 1""",
+                                list(node_ids) * 4).fetchone()
+            if used:
+                raise BusinessException(f"节点正在被模板 {used[0]} 引用，请先解除引用")
+            conn.execute(f"DELETE FROM tb_node WHERE id IN ({marks})", node_ids)
+        return True
 
     def update_status(self, node_id: str, status: int) -> bool:
         """

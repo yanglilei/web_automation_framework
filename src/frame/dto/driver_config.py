@@ -1,9 +1,10 @@
-import os
 from dataclasses import dataclass
 from typing import Optional, Any, Dict
 
-from src.frame.common.exceptions import ParamError
-from src.utils.sys_path_utils import SysPathUtils
+from src.frame.common.exceptions import BusinessException, ParamError
+from src.frame.config.config_registry import DRIVER_KEYS, REGISTRY
+from src.frame.config.config_resolver import driver_fields
+from src.frame.config.config_validator import encode
 
 
 @dataclass
@@ -33,36 +34,15 @@ class DriverConfigFormatter:
         :raise: ParamError
         :return:
         """
-        browser_type = cls._format_param(driver_config, "browser_type", "0", optional_val=("0", "1"))
-        browser_exe_position = driver_config.get("browser_exe_position")
-        # if browser_type == "0":
-            # if not browser_exe_position or not browser_exe_position.strip():
-            #     raise ParamError("请指定浏览器位置")
-            # elif not os.path.isabs(browser_exe_position):
-            #     # 相对路径
-            #     browser_exe_position = os.path.join(SysPathUtils.get_root_dir(), browser_exe_position)
-
-            # browser_exe_position = browser_exe_position.strip()
-            # # 绝对路径
-            # if not os.path.exists(browser_exe_position):
-            #     raise ParamError("请指定正确的浏览器位置")
-
-        hook_port = driver_config.get("hook_port")
-        if hook_port:
-            try:
-                int(hook_port)
-            except:
-                raise ParamError("请指定正确的hook端口")
-
-        headless_mode = cls._format_param(driver_config, "headless_mode", "1", optional_val=("0", "1"))
-        incognito_mode = cls._format_param(driver_config, "incognito_mode", "1", optional_val=("0", "1"))
-        is_selenium_wire = cls._format_param(driver_config, "is_selenium_wire", "0", optional_val=("0", "1"))
-        return DriverConfig(browser_exe_position, hook_port, headless_mode, incognito_mode,
-                            is_selenium_wire, browser_type, driver_config.get("driver_path", "").strip())
-
-    @classmethod
-    def _format_param(cls, driver_config, param_name, default_val, optional_val=("0", "1")):
-        val = driver_config.get(param_name, default_val)
-        if val not in optional_val:
-            raise ParamError(f"{param_name}只能为：{optional_val}")
-        return val
+        try:
+            supplied = driver_fields(driver_config or {})
+            params = {}
+            for key in DRIVER_KEYS:
+                field = REGISTRY.get(key)
+                raw = supplied.get(key, field.default)
+                params[key] = encode(field, raw)
+            params["driver_path"] = params["driver_path"].strip()
+            params["hook_port"] = params["hook_port"] or None
+            return DriverConfig(**params)
+        except BusinessException as exc:
+            raise ParamError(exc.error_desc) from exc

@@ -1,25 +1,19 @@
+import asyncio
+import inspect
 import os
-import threading
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 
 import shortuuid
 
 from src.frame.base.base_task_node import BaseNode, JSNode, BasePYNode
-from src.frame.common.constants import NodeState
-from src.frame.component_manager import component_manager
-from src.utils.clazz_utils import ClazzUtils
+from src.frame.common.constants import ControlCommand
+from src.frame.common.exceptions import LoginElsewhereException, SessionExpiredException
+from src.frame.component_manager import component_manager, normalize_component_path
 from src.utils.sys_path_utils import SysPathUtils
 
 
 class Task:
-    # 热加载锁
-    # 用途：保证执行过程中，热加载的节点在下次执行时一定是最新的！
-    # 背景：循环执行的任务中：A->B->A循环执行
-    # 描述：若是B节点正在运行中，被修改了代码，若是hot_reload（热加载方法）执行较慢，会导致B节点stop()之后A节点，再返回到旧的B节点，导致B节点热加载失败。
-    # 结果：因此需要加锁，保证执行过程中，B节点在下次执行时一定是热加载过的。
-    hot_reload_lock = threading.Lock()
-
     def __init__(self, driver, user_config: Tuple[str, str], task_config, logger,
                  user_manager=None):
         self.driver = driver  # 浏览器驱动
@@ -44,7 +38,15 @@ class Task:
             raise ValueError("用户配置错误，用户名不能为空")
         self.username = user_config[0]  # 用户名必传，即使是无用户任务，也要传用户名
         self.support_hot_reload_nodes = []  # 支持热加载节点
-        self.hot_reloaded_nodes = []  # 已热加载的节点列表
+        self._pending_versions = {}
+        self._prepared_reload = None
+        self._loop = None
+        self._active_node = None
+        self._control_tasks = set()
+        self._stop_requested = False
+        self.pause_requested = False
+        self.previous_node = None
+        self.previous_output = None
         self.init_nodes()  # 初始化节点
 
     def init_nodes(self):
@@ -106,7 +108,8 @@ class Task:
             # 注册节点实例
             self.register_node(node_instance)
             # 注册热加载节点
-            if node_cfg.get("node_params", {}).get("is_support_hot_reload"):
+            if (node_cfg.get("node_params", {}).get("is_support_hot_reload")
+                    and isinstance(node_instance, BasePYNode)):
                 self.support_hot_reload_nodes.append(node_instance.node_id)
 
         if self.start_node_id not in self.nodes:
@@ -124,7 +127,7 @@ class Task:
         self.nodes[node_id] = node
         node.bind_task(self)
 
-    def create_node_instance(self, node_cfg: Dict[str, Any]) -> BaseNode:
+    def create_node_instance(self, node_cfg: Dict[str, Any], component_cls=None, version=None) -> BaseNode:
         """
         创建节点实例
         :param node_cfg: 节点配置信息 tb_node表
@@ -140,9 +143,12 @@ class Task:
         # python组件中也可支持调用JS组件，但JS组件无法调用Python组件。
         if component_ext == ".py":
             # 加载Python组件（支持热更新）
-            component_cls = self.component_manager.load_component(component_path, BasePYNode,
-                                                                  str(Path(SysPathUtils.get_root_dir(),
-                                                                           "components_deps")))
+            if version is None and component_cls is None:
+                version = self.component_manager.load_version(
+                    component_path, BasePYNode, str(Path(SysPathUtils.get_root_dir(), "components_deps"))
+                )
+            if version is not None:
+                component_cls = version.node_class
             # 创建python节点实例
             node_instance = component_cls(
                 driver=self.driver,
@@ -153,6 +159,7 @@ class Task:
                 user_config=self.user_config,
                 logger=self.logger,
             )
+            node_instance._component_version = version
 
         elif component_ext == ".js":
             # 创建js节点实例
@@ -171,6 +178,43 @@ class Task:
         return node_instance
 
     async def run(self, reset_context: bool = True) -> bool:
+        """Subscribe only while this task owns a live event loop."""
+        from src.frame.hot_reload_manager import NodeHotReloadManager
+
+        manager = NodeHotReloadManager()
+        self._loop = asyncio.get_running_loop()
+        loop = self._loop
+        subscriptions = []
+        paths = {self.nodes[node_id].node_config["component_path"]
+                 for node_id in self.support_hot_reload_nodes}
+
+        def notify(path, version):
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(self.hot_reload, path, version)
+
+        try:
+            for path in paths:
+                identifier = (self.task_uuid, path)
+                manager.watch_node_file(identifier, path, notify)
+                subscriptions.append(identifier)
+            return await self._run(reset_context)
+        finally:
+            self._loop = None
+            self._active_node = None
+            self._pending_versions.clear()
+            prepared, self._prepared_reload = self._prepared_reload, None
+            try:
+                for command in tuple(self._control_tasks):
+                    command.cancel()
+                if self._control_tasks:
+                    await asyncio.gather(*self._control_tasks, return_exceptions=True)
+                if prepared is not None:
+                    await prepared[1].clean_up()
+            finally:
+                for identifier in subscriptions:
+                    manager.unwatch_node_file(identifier)
+
+    async def _run(self, reset_context: bool) -> bool:
         """
         执行整个任务流程
         :return : True-成功；False-失败
@@ -178,6 +222,10 @@ class Task:
         if reset_context:
             self.context = {}
             self.executed_nodes = []  # 重置执行链路
+            self.previous_node = None
+            self.previous_output = None
+        self._stop_requested = False
+        self.pause_requested = False
         task_name = f"{self.task_config.get('batch_info').get('project_name')} - {self.task_tmpl.get('name')}"
         self.logger.info(f"===== 启动【{task_name}】任务 =====")
         # 任务成功标志
@@ -191,53 +239,105 @@ class Task:
             # 任务整体重登次数（从头执行的次数）
             task_relogin_count = 0
             # 核心调度逻辑：按next_node_id循环执行
-            while self.current_node_id:
+            while self.current_node_id and not self._stop_requested:
                 # 1.获取当前节点（load_config方法中实例化了所有节点）
                 current_node = self.nodes.get(self.current_node_id)
                 if not current_node:
                     self.logger.error(f"节点 {self.current_node_id} 不存在，流程终止")
+                    is_success = False
                     break
+
+                replacement = self._build_pending_node(current_node)
+                if replacement is not None:
+                    self.register_node(replacement)
+                    current_node = replacement
+                self._active_node = current_node
 
                 node_name = current_node.node_name
                 node_params = current_node.node_config.get("node_params", {})
 
                 self.logger.info(f"开始执行节点: {self.current_node_id} ({node_name})")
                 # 2.执行当前节点
-                node_success = await current_node.execute(self.context)
-                with self.hot_reload_lock:  # 加锁目的：有热更新节点时，等待热更新执行完毕
-                    # 3.清理当前节点，非常重要！节点中需要清理的资源，如变量、文件、数据库连接等
+                try:
+                    try:
+                        node_success = await current_node.execute(self.context)
+                    except (SessionExpiredException, LoginElsewhereException) as exc:
+                        current_node.pack_result(False, str(exc))
+                        current_node.node_result["outcome"] = exc.outcome
+                        node_success = False
+                    node_result = current_node.get_node_result()
+                    outcome = node_result.get("outcome")
+                    reason = node_result.get("error_msg", "")
+                finally:
                     await current_node.clean_up()
-                    if self.current_node_id in self.hot_reloaded_nodes:
-                        # 清空热更新节点列表
-                        self.hot_reloaded_nodes = []
-                        # 被热更新了，则重新执行当前节点（在hot_reload中当前节点的实例已经被更新了）
-                        self.current_node_id = current_node.node_id
+                needs_login = outcome == "relogin_required" or (
+                    not outcome and self._is_need_relogin(node_params, reason)
+                )
+                prepared, self._prepared_reload = self._prepared_reload, None
+                self._active_node = None
+                if prepared is not None:
+                    old_node, new_node = prepared
+                    if (old_node is current_node and not self._stop_requested and not needs_login
+                            and node_success and outcome in (None, "continue")):
+                        self.register_node(new_node)
+                        self.logger.info("节点 %s 已切换插件版本 %s", new_node.node_id,
+                                         new_node._component_version.digest[:12])
                         continue
+                    # A terminal result wins over a prepared replacement. It has not executed.
+                    await new_node.clean_up()
+                    # If the workflow continues elsewhere (e.g. relogin), reconsider the
+                    # valid version at its next execution instead of losing the notification.
+                    newest = self._pending_versions.get(new_node.node_id)
+                    if newest is None or newest.generation < new_node._component_version.generation:
+                        self._pending_versions[new_node.node_id] = new_node._component_version
 
-                if not node_success:
-                    self.logger.info(f"节点 {self.current_node_id} ({node_name}) 执行完毕！发出结束信号，流程终止！")
+                if outcome in ("login_elsewhere", "failed"):
+                    self.logger.error(f"节点【{node_name}】停止当前用户任务：{reason}")
+                    is_success = False
                     break
-
-                self.logger.info(f"节点 {self.current_node_id} ({node_name}) 执行完毕！准备执行下一个节点！")
-                # 将当前节点加入执行链路
-                self.executed_nodes.append(self.current_node_id)
-                # 获取节点执行结果
-                node_result = current_node.get_node_result()
-                # 3.处理重登，通过错误消息匹配重登关键词，且任务重登次数未超限
-                # 节点中遇到需要重登的情况时需要特殊返回：execute()返回True，且node_result中is_success=True，并设置error_msg，此处会去匹配关键词
-                if self._is_need_relogin(node_params, node_result.get("error_msg", "")):
-                    if task_relogin_count < max_task_relogin_times:
-                        self.logger.warning(f"节点{node_name}匹配重登关键词，准备任务重登")
-                        task_relogin_count += 1
-                        self.logger.info(f"任务重登次数更新为：{task_relogin_count}，即将执行登录节点（一次登录）")
-                        self.current_node_id = node_params.get("relogin_node_id")
+                if self._stop_requested:
+                    break
+                if needs_login:
+                    target = node_params.get("relogin_node_id")
+                    if not node_params.get("is_support_relogin"):
+                        self.logger.error(f"节点【{node_name}】未启用异常重登：{reason}")
+                    elif task_relogin_count >= max_task_relogin_times:
+                        self.logger.error(f"重登次数已用尽（{max_task_relogin_times}次）：{reason}")
+                    elif target not in self.nodes:
+                        self.logger.error(f"节点【{node_name}】的重登目标无效：{target}")
+                    elif outcome == "relogin_required" and self.nodes[target].node_type != "login":
+                        self.logger.error(f"节点【{node_name}】的重登目标 {target} 应为登录节点")
                     else:
-                        self.logger.error(f"任务整体重登次数已达上限（{max_task_relogin_times}次），任务失败！")
-                        is_success = False
-                        break
-                else:
-                    # 获取下一个节点ID
-                    self.current_node_id = current_node.next_node_id
+                        task_relogin_count += 1
+                        self.logger.warning(f"节点【{node_name}】触发第 {task_relogin_count}/{max_task_relogin_times} 次重登：{reason}")
+                        self.context.clear()
+                        self.executed_nodes.clear()
+                        self.previous_node = None
+                        self.previous_output = None
+                        # 插件可能在实例中缓存课程页、frame 或项目导航状态。
+                        for config in self.task_config["task_nodes"]:
+                            old_node = self.nodes[config["node_id"]]
+                            replacement = self._build_pending_node(old_node)
+                            if replacement is None:
+                                replacement = self.create_node_instance(
+                                    config, type(old_node), getattr(old_node, "_component_version", None))
+                            self.register_node(replacement)
+                        self.current_node_id = target
+                        continue
+                    is_success = False
+                    break
+                if outcome == "finished" or (not outcome and not node_success):
+                    # 旧插件也用 False 表示课程全部完成，保留正常结束语义。
+                    self.logger.info(f"节点【{node_name}】发出结束信号：{reason}")
+                    break
+                if outcome not in (None, "continue"):
+                    self.logger.error(f"节点【{node_name}】返回未知 outcome：{outcome}")
+                    is_success = False
+                    break
+                self.executed_nodes.append(self.current_node_id)
+                self.previous_node = current_node
+                self.previous_output = dict(node_result.get("output_data") or {})
+                self.current_node_id = current_node.next_node_id
             else:
                 self.logger.info(f"无下一个节点，任务执行完毕！")
         except Exception as e:
@@ -252,42 +352,97 @@ class Task:
             self.logger.info(f"===== 任务【{task_name}】执行完成，状态：{'成功' if is_success else '失败'} =====")
         return is_success
 
-    def hot_reload(self, component_path: str):
-        """
-        热加载
-        找到需要热加载的节点，重载代码，创建实例，并将该实例加入到节点列表。
-        :param component_path: 组件路径
-        :return:
-        """
-        target_task_node = None
-        for task_node_id in self.support_hot_reload_nodes:
-            if component_path == self.nodes[task_node_id].node_config.get("component_path"):
-                target_task_node = self.nodes[task_node_id]
-                break
+    def hot_reload(self, component_path: str, version=None):
+        """Accept a validated version on the task's own event loop."""
+        loop = self._loop
+        if loop is None:
+            return
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not loop:
+            loop.call_soon_threadsafe(self.hot_reload, component_path, version)
+            return
+        path = normalize_component_path(component_path)
+        if version is None:
+            try:
+                version = self.component_manager.refresh_version(path, BasePYNode)
+            except Exception:
+                self.logger.exception("组件热加载失败：%s", path)
+                return
+        for node_id in self.support_hot_reload_nodes:
+            node = self.nodes[node_id]
+            if node.node_config["component_path"] != path:
+                continue
+            known = self._pending_versions.get(node_id, node._component_version)
+            if self._prepared_reload is not None and self._prepared_reload[0] is node:
+                prepared = self._prepared_reload[1]._component_version
+                if prepared.generation > known.generation:
+                    known = prepared
+            if version.generation <= known.generation:
+                continue
+            self._pending_versions[node_id] = version
+            if node is self._active_node:
+                wake = getattr(node, "wake_for_hot_reload", None)
+                if wake is not None:
+                    wake()
 
-        if not target_task_node:
-            self.logger.info(f"任务【{self.task_uuid}】忽略热更新，原因：未找到组件路径:{component_path}")
+    def _build_pending_node(self, old_node):
+        version = self._pending_versions.pop(old_node.node_id, None)
+        if version is None or version.generation <= old_node._component_version.generation:
+            return None
+        try:
+            return self.create_node_instance(old_node.node_config, version=version)
+        except Exception:
+            self.logger.exception("节点 %s 新版本构造失败，继续使用旧版本", old_node.node_id)
+            return None
+
+    def prepare_hot_reload(self, node):
+        """Called by the monitor only at a safe boundary, before it exits."""
+        if node is not self._active_node or self._stop_requested or self.pause_requested:
+            return False
+        replacement = self._build_pending_node(node)
+        if replacement is None:
+            return False
+        self._prepared_reload = (node, replacement)
+        return True
+
+    def request_control(self, command, reason):
+        """Route UI commands through the same event loop as the running node."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._apply_control, command, reason)
+        except RuntimeError:
             return
 
-        with self.hot_reload_lock:
-            # 1.中断旧组件
-            if target_task_node.state == NodeState.RUNNING:
-                # 以课程监控节点为例，当调用stop()时会触发中断，会正常退出，返回True，自动执行下一个节点的逻辑
-                # 因此热更新时，此处仅需要中断，不需要任何逻辑，但是可能存在一个bug，创建新的节点实例速度较慢，而旧节点的下一个节点已经执行完了，就会重新执行旧的节点，导致热加载失败！
-                if hasattr(target_task_node, "terminate"):
-                    target_task_node.terminate("热加载中断")
-                # TODO 待解决！为何此处clean_up后会导致热加载不会退出！20260107 20:48
-                # if hasattr(target_task_node, "clean_up"):
-                #     target_task_node.clean_up()
-            # 2.重新加载组件，创建新的组件实例
-            new_node_instance = self.create_node_instance(target_task_node.node_config)
-            # 3.复制属性
-            ClazzUtils.copy_object_attributes(target_task_node, new_node_instance, False)
-            # 3.重新注册节点
-            self.register_node(new_node_instance)
-            # 4.加入需要热加载的节点列表，在run方法中用到
-            self.hot_reloaded_nodes.append(target_task_node.node_id)
-            self.logger.info(f"任务【{self.task_uuid}】节点【{target_task_node.node_name}】热更新成功")
+    def _apply_control(self, command, reason):
+        node = self._active_node
+        if node is None or not node.supports_command(command):
+            return
+        try:
+            if command == ControlCommand.TERMINATE:
+                self._stop_requested = True
+                result = node.terminate(reason, True)
+            elif command == ControlCommand.PAUSE:
+                self.pause_requested = True
+                result = node.pause(reason)
+            else:
+                self.pause_requested = False
+                result = node.resume(reason)
+            if inspect.isawaitable(result):
+                pending = asyncio.ensure_future(result)
+                self._control_tasks.add(pending)
+                pending.add_done_callback(self._control_done)
+        except Exception:
+            self.logger.exception("节点控制指令执行失败：%s", command.value)
+
+    def _control_done(self, pending):
+        self._control_tasks.discard(pending)
+        if not pending.cancelled() and pending.exception() is not None:
+            self.logger.error("异步节点控制指令执行失败：%s", pending.exception())
 
     def get_node(self, node_id: int) -> Optional[BaseNode]:
         """52
@@ -316,4 +471,4 @@ class Task:
     def _complete_component_path(self, component_path: str):
         if not Path(component_path).is_absolute():
             component_path = str(Path(SysPathUtils.get_root_dir(), component_path))
-        return component_path
+        return normalize_component_path(component_path)

@@ -1,6 +1,6 @@
 # 后台任务管理器（负责任务执行，通过信号与UI通信）
 from concurrent.futures import wait
-from threading import Lock
+from threading import RLock
 from typing import Dict, List
 
 from PyQt5.QtCore import QObject, pyqtSignal
@@ -22,7 +22,7 @@ class TaskManager(QObject):
         self.is_running = False  # 任务运行状态，还有任务在运行时返回True，没有任务时返回False
         self.logger = logger  # 日志实例
         self.db = db  # 数据库管理器
-        self._registry_lock = Lock()
+        self._registry_lock = RLock()
         self._batch_releases = {}
         self._running_batches = set()
         self.task_batch_executors: Dict[int, TaskBatchExecutor] = {}  # 任务动作信息，key：批次号，value：任务执行器
@@ -50,13 +50,22 @@ class TaskManager(QObject):
             if task_batch.get("execute_status") != 0:
                 self.logger.error(f"任务批次状态异常，跳过任务！任务批次ID：{task_batch.get('id')}")
                 continue
+            if task_batch.get("id") is not None:
+                from src.frame.services import snapshot_service
+                with self.db.task_batch_dao.get_db_connection() as conn:
+                    snapshot = snapshot_service.read(conn, task_batch)
+                if snapshot is None:
+                    raise BusinessException("旧版批次请先预览并同步配置")
+                task_batch = {**task_batch, "global_config": snapshot["global_config"]}
+                task_batch_configs.append((task_batch, snapshot))
+                continue
             task_tmpl_id = task_batch.get("task_tmpl_id")
-            task_tmpl = db.task_tmpl_dao.get_by_id(task_tmpl_id)
+            task_tmpl = self.db.task_tmpl_dao.get_by_id(task_tmpl_id)
             if not task_tmpl:
                 self.logger.error(
                     f"未找到任务模板，跳过任务！任务批次ID：{task_batch.get('id')}，任务模板ID：{task_tmpl_id}")
                 continue
-            if task_tmpl.get("status") == 0:
+            if task_tmpl.get("status") != 1:
                 self.logger.error(
                     f"任务模板未启用，跳过任务！任务模板ID：{task_batch.get('task_tmpl_id')}，任务模板ID：{task_tmpl_id}")
                 continue
@@ -81,6 +90,11 @@ class TaskManager(QObject):
 
             # 加载模板配置信息
             for task_batch, task_tmpl in task_batch_configs:
+                if "task_nodes" in task_tmpl and "version" in task_tmpl:
+                    task_batches_config.append({"batch_no": task_batch["batch_no"], "batch_info": task_batch,
+                                               "user_range_signature": task_tmpl.get("user_range_signature"),
+                                               **{k:task_tmpl[k] for k in ("task_tmpl","task_nodes","task_tmpl_config")}})
+                    continue
                 # 加入任务模板信息
                 task_config = {"batch_no": task_batch.get("batch_no"), "batch_info": task_batch, "task_tmpl": task_tmpl}
                 # task_config.update(task_tmpl)
@@ -90,6 +104,8 @@ class TaskManager(QObject):
                 if not nodes:
                     self.logger.error(f"未找到节点，任务模板ID：{task_tmpl_id}，未配置节点！")
                     continue
+                if task_tmpl.get("start_node_id") not in {node["node_id"] for node in nodes}:
+                    raise BusinessException(f"模板「{task_tmpl['name']}」没有有效的起始节点，请在配置节点中设置起点")
                 task_config["task_nodes"] = nodes
                 # 获取任务模板配置信息
                 config = self.db.task_tmpl_config_dao.get_by_task_tmpl_id(task_tmpl_id)
@@ -111,6 +127,8 @@ class TaskManager(QObject):
         若一次提交中含多个批次，则每个批次顺序执行
         :param task_batches: 任务批次信息 看tb_task_batch表
         """
+        if task_batches and all(batch.get("id") is not None for batch in task_batches):
+            return self.start_ids([batch["id"] for batch in task_batches])
         executor = TaskBatchExecutor(self.load_config(task_batches), self.logger)
         executor.one_task_batch_finished.connect(self.on_one_task_batch_finished)
         executor.finished.connect(self._on_executor_finished)
@@ -124,6 +142,72 @@ class TaskManager(QObject):
             self._running_batches.update((executor.action_id, n) for n in executor.batch_nos)
             self.is_running = True
             executor.start()
+
+    def assert_available(self, numbers):
+        for number in numbers:
+            release = self._batch_releases.get(number)
+            if release is not None and not release.is_released:
+                raise BusinessException(f"批次 {number} 已提交或仍占用资源")
+
+    def start_ids(self, batch_ids):
+        """所有界面共用入口，提交前锁定批次及快照。"""
+        from src.frame.services import snapshot_service
+        from src.frame.services.user_import_service import check_before_start
+        ids = list(dict.fromkeys(batch_ids))
+        if not ids:
+            raise BusinessException("请选择批次")
+        configs = []
+        with self._registry_lock:
+            with self.db.task_batch_dao.get_db_connection(write=True) as conn:
+                for batch_id in ids:
+                    row = conn.execute("SELECT * FROM tb_task_batch WHERE id=?", (batch_id,)).fetchone()
+                    if not row or row["execute_status"] != 0:
+                        raise BusinessException("请选择尚未提交的待运行批次")
+                    batch = self.db.task_batch_dao._read_batch(row)
+                    self.assert_available([batch["batch_no"]])
+                    snapshot = snapshot_service.read(conn, batch)
+                    if snapshot is None:
+                        raise BusinessException(f"批次 {batch['batch_no']} 为旧版配置，请先预览并同步")
+                    if batch["user_mode"] == 1:
+                        check_before_start(batch["user_info"], snapshot.get("user_range_signature"))
+                    elif batch["user_mode"] == 2:
+                        users = batch["user_info"]
+                        if not isinstance(users, list) or not users or any(
+                                not isinstance(u, dict) or not u.get("username") or not u.get("password") for u in users):
+                            raise BusinessException("批次文本用户信息无效，请重新创建")
+                    batch["global_config"] = snapshot["global_config"]
+                    configs.append({"batch_no": batch["batch_no"], "batch_info": batch,
+                                    "user_range_signature": snapshot.get("user_range_signature"),
+                                    **{k:snapshot[k] for k in ("task_tmpl","task_nodes","task_tmpl_config")}})
+                action = conn.execute("INSERT INTO tb_action(batch_ids) VALUES (?)",
+                                      (",".join(map(str, ids)),)).lastrowid
+                for config in configs:
+                    batch = config["batch_info"]
+                    batch["action_id"] = action
+                    batch["execute_status"] = 1
+                    conn.execute("UPDATE tb_task_batch SET execute_status=1,action_id=? WHERE id=?", (action,batch["id"]))
+            configs.sort(key=lambda c: c["batch_info"]["priority"])
+            executor = None
+            try:
+                executor = TaskBatchExecutor(configs, self.logger)
+                executor.one_task_batch_finished.connect(self.on_one_task_batch_finished)
+                executor.finished.connect(self._on_executor_finished)
+                self.task_batch_executors[action] = executor
+                self._batch_releases.update(executor.releases)
+                self._running_batches.update((action,n) for n in executor.batch_nos)
+                self.is_running = True
+                executor.start()
+            except Exception:
+                self.task_batch_executors.pop(action, None)
+                for config in configs:
+                    number = config["batch_no"]
+                    self._batch_releases.pop(number, None)
+                    self._running_batches.discard((action,number))
+                self.is_running = bool(self._running_batches)
+                with self.db.task_batch_dao.get_db_connection(write=True) as conn:
+                    conn.execute("UPDATE tb_task_batch SET execute_status=0,action_id=NULL WHERE action_id=?", (action,))
+                raise
+        return True
 
     def free_resource(self, batch_nos: List[str]):
         """由界面的后台工作线程调用，一次投递所有请求后等待实际清理结果。"""
@@ -158,7 +242,10 @@ class TaskManager(QObject):
 
     def reset_status(self, batch_nos: List[str]):
         try:
-            self.db.task_batch_dao.reset_status(batch_nos)
+            with self._registry_lock:
+                self.assert_available(batch_nos)
+                # 界面共用管理器且应用限制单开，退出异常留下的状态允许手动恢复。
+                self.db.task_batch_dao.reset_status(batch_nos, allow_orphan=True)
         except Exception as e:
             raise BusinessException(str(e))
         return "重置状态成功！"
