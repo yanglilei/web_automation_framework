@@ -1,6 +1,8 @@
 """发布自检：临时数据库、实际程序入口和本地页面组件。"""
+from contextlib import closing
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -23,6 +25,20 @@ class LocalSmokeNode(BaseMonitorCourseTaskNode):
 
 UPDATED_FIXTURE = FIXTURE.replace('write_text("old",encoding="utf8")',
                                   'write_text("new",encoding="utf8")\n        self.terminate("热加载自检完成")')
+UPGRADE_COMPONENT = Path('components/others/release_upgrade_probe.py')
+UPGRADE_TEMPLATE = 'EXE 替换验收模板'
+UPGRADE_FIXTURE = UPDATED_FIXTURE.replace('热加载自检完成', '已安装插件自检完成')
+
+
+def _verify_upgrade_fixture(root, database_path):
+    component = root / UPGRADE_COMPONENT
+    if component.read_text(encoding='utf-8') != UPGRADE_FIXTURE:
+        raise RuntimeError('已有安装目录的升级测试插件不匹配')
+    uri = Path(database_path).resolve().as_uri() + '?mode=ro'
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        template = conn.execute('SELECT 1 FROM tb_task_tmpl WHERE name=?', (UPGRADE_TEMPLATE,)).fetchone()
+    if not template:
+        raise RuntimeError('原配置库缺少升级测试模板')
 
 
 def run(report_path):
@@ -49,6 +65,10 @@ def run(report_path):
     widget=None
     editor=None
     try:
+        installed_probe = os.environ.get('MONSTER_SMOKE_INSTALLED_LAYOUT') == '1'
+        if installed_probe:
+            _verify_upgrade_fixture(Path(SysPathUtils.get_root_dir()), old_path)
+            result['checks'].append('保留原配置库和外置插件')
         with tempfile.TemporaryDirectory(prefix="monster-smoke-") as temp:
             base_db.DB_FILE_PATH=str(Path(temp)/"smoke.db")
             try:
@@ -57,12 +77,15 @@ def run(report_path):
                 p=db.project_dao.add_one({"name":"本地自检","remark":""})
                 t=db.task_tmpl_dao.add_one(dict(project_id=p,domain="local",name="发布自检",
                                               business_type="learning",login_interval=0,is_quit_browser_when_finished=1))
-                component=Path(temp)/"local_smoke_node.py"
                 marker=Path(temp)/"result.txt"
-                component.write_text(FIXTURE,encoding="utf8")
+                if installed_probe:
+                    component = UPGRADE_COMPONENT
+                else:
+                    component=Path(temp)/"local_smoke_node.py"
+                    component.write_text(FIXTURE,encoding="utf8")
                 n=db.node_dao.add_one(dict(code="smoke",name="本地页面",type="monitor",component_path=str(component)))
                 db.task_tmpl_node_mapping_dao.update_by_task_tmpl_id(t,[{"node_id":n,"node_params":{
-                    "poll_interval":3,"smoke_marker":str(marker), "is_support_hot_reload":True}}],start_node_id=n)
+                    "poll_interval":3,"smoke_marker":str(marker), "is_support_hot_reload":not installed_probe}}],start_node_id=n)
                 service=WorkflowService()
                 workflow=service.load(t)
                 service.save(workflow,workflow.initial)
@@ -90,7 +113,7 @@ def run(report_path):
                 updated=False
                 while time.monotonic()<deadline:
                     app.processEvents()
-                    if not updated and marker.is_file() and marker.read_text(encoding="utf8")=="old":
+                    if not installed_probe and not updated and marker.is_file() and marker.read_text(encoding="utf8")=="old":
                         replacement=component.with_suffix(".tmp")
                         replacement.write_text(UPDATED_FIXTURE,encoding="utf8")
                         try:
@@ -107,9 +130,11 @@ def run(report_path):
                 if manager._executors_snapshot():
                     raise RuntimeError("浏览器或执行器释放超时")
                 if (batch["execute_status"]!=2 or batch["success_user"]!=1 or batch["fail_user"]
-                        or not updated or not marker.is_file() or marker.read_text(encoding="utf8")!="new"):
+                        or (not installed_probe and not updated)
+                        or not marker.is_file() or marker.read_text(encoding="utf8")!="new"):
                     raise RuntimeError(f"本地执行失败，状态={batch['execute_status']} 成功={batch['success_user']} 失败={batch['fail_user']}")
-                result["checks"].extend(["真实任务组件与本地浏览器","监控插件运行中热加载","快照装载和批次统计","浏览器及任务执行器释放"])
+                plugin_check = '直接使用安装目录下的相对路径插件' if installed_probe else '监控插件运行中热加载'
+                result["checks"].extend(["真实任务组件与本地浏览器",plugin_check,"快照装载和批次统计","浏览器及任务执行器释放"])
                 result["ok"]=True
             finally:
                 if manager and manager._executors_snapshot():

@@ -6,8 +6,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from sympy import false
-
 from src.utils.process_utils import ProcessUtils
 
 sys.coinit_flags = 2
@@ -24,8 +22,8 @@ from src.frame.common.activate_manager import ActivationManager
 from src.frame.common.common import release
 from src.frame.common.qt_log_redirector import LOG, qt_logger
 from src.frame.dao.db_manager import db
+from src.frame.services.execution_service import has_running_task
 from src.ui.config_center.ui_config_center import ConfigCenterWidget
-from src.ui.running_center.ui_running_center import RunningCenterWidget
 from src.ui.widgets.desktop_style import MUTED, NAVIGATION, SUCCESS, desktop_theme, navigation_icon, set_tone, use_theme
 from src.utils.sys_path_utils import SysPathUtils
 
@@ -62,7 +60,7 @@ class ConfigCenterPage(BasePage):
         ly_main.addWidget(settings)
         self.setLayout(ly_main)
 
-@dataclass(init=false)
+@dataclass(init=False)
 class LogPage(BasePage):
     tb_log_info: QTextBrowser = None
     gb_log_info: QGroupBox = None
@@ -79,26 +77,17 @@ class LogPage(BasePage):
         ly_main.addWidget(self.gb_log_info)
         self.setLayout(ly_main)
 
-@dataclass(init=False)
 class RunningCenterPage(BasePage):
     """2. 运行中心页面"""
-    running_center_widget: Optional[RunningCenterWidget] = None
-    timer: Optional[QTimer] = None
-    # 运行状态刷新信号
-    running_status_refresh_signal = pyqtSignal(bool)
 
     def init_ui(self):
+        from src.ui.running_center.ui_running_center import RunningCenterWidget
+
         ly_main = QVBoxLayout()
         self.running_center_widget = RunningCenterWidget()
         ly_main.addWidget(self.running_center_widget)
         self.setLayout(ly_main)
-
-        self.timer = QTimer()
-        self.timer.timeout.connect(self.refresh_running_status)
-        self.timer.start(1000)
-
-    def refresh_running_status(self):
-        self.running_status_refresh_signal.emit(self.has_running_task())
+        ActivationManager().update_remaining_time()
 
     def has_running_task(self):
         return self.running_center_widget.has_running_task()
@@ -305,6 +294,9 @@ class MainWindow(QMainWindow):
         self.setGeometry(100, 100, 1000, 700)  # 初始窗口大小
         # self.setMinimumSize(1200, 680)  # 最小窗口尺寸，避免缩放过小
         self.init_ui()  # 初始化UI
+        self.running_status_timer = QTimer(self)
+        self.running_status_timer.timeout.connect(self.refresh_running_status)
+        self.running_status_timer.start(1000)
         # self.resource_monitor = ResourceMonitor(LOG, self.running_center_page)
         # self.resource_monitor.start()
 
@@ -460,6 +452,9 @@ class MainWindow(QMainWindow):
         self.running_label.setText("状态：运行中" if is_running else "状态：待机")
         set_tone(self.running_label, "success" if is_running else "")
 
+    def refresh_running_status(self):
+        self.update_running_indicator(has_running_task())
+
     def on_activation_status_changed(self, is_activated, remaining_text):
         """激活状态变化时更新UI"""
         if not self.is_need_activate:
@@ -534,9 +529,7 @@ class MainWindow(QMainWindow):
         # 注册页面（低耦合核心：新增页面只需在这里添加）
         self.config_center_page = ConfigCenterPage()
         self.config_center_page.batch_open_requested.connect(self.open_task_batch)
-        self.running_center_page = RunningCenterPage()
-        self.running_center_page.running_status_refresh_signal.connect(self.update_running_indicator)
-        # self.running_center_page.running_status_refresh_signal.connect(self.resource_monitor.free_resource)
+        self._running_center_placeholder = QWidget()
         self.log_page = LogPage()
 
         self.activation_page = ActivationPage()
@@ -544,21 +537,32 @@ class MainWindow(QMainWindow):
 
         # 添加到堆叠窗口
         stacked_widget.addWidget(self.config_center_page)
-        stacked_widget.addWidget(self.running_center_page)
+        stacked_widget.addWidget(self._running_center_placeholder)
         stacked_widget.addWidget(self.log_page)
 
         stacked_widget.addWidget(self.activation_page)
 
         # 绑定页面消息信号（示例：页面向主窗口发送消息）
         self.config_center_page.message_signal.connect(self.show_message)
-        self.running_center_page.message_signal.connect(self.show_message)
         self.activation_page.message_signal.connect(self.show_message)
 
         return stacked_widget
 
     def switch_page(self, index):
         """切换堆叠窗口的页面"""
+        if self.running_center_page is None and self.stacked_widget.widget(index) is self._running_center_placeholder:
+            self._ensure_running_center()
         self.stacked_widget.setCurrentIndex(index)
+
+    def _ensure_running_center(self):
+        if self.running_center_page is None:
+            page = RunningCenterPage()
+            page.message_signal.connect(self.show_message)
+            index = self.stacked_widget.indexOf(self._running_center_placeholder)
+            self.stacked_widget.removeWidget(self._running_center_placeholder)
+            self._running_center_placeholder.deleteLater()
+            self.stacked_widget.insertWidget(index, page)
+            self.running_center_page = page
 
     def open_task_batch(self, batch_id):
         try:
@@ -569,6 +573,8 @@ class MainWindow(QMainWindow):
         if not batch:
             QMessageBox.warning(self, "批次不可用", f"批次 ID {batch_id} 已不存在。")
             return
+        if self.running_center_page is None:
+            self._ensure_running_center()
         running = self.running_center_page.running_center_widget.tab_execute_task
         page = (running.semi_automation_task_page if batch["run_mode"] == 2
                 else running.full_automation_task_page)

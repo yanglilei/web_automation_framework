@@ -274,7 +274,7 @@ def test_busy_and_start_only_selected(setup):
         fake.batch_nos=[c["batch_no"] for c in configs]
         fake.releases={n:Mock(is_released=False) for n in fake.batch_nos}
         return fake
-    with patch("src.frame.task_manager.TaskBatchExecutor",side_effect=executor) as factory:
+    with patch("src.frame.task_batch_executor.TaskBatchExecutor",side_effect=executor) as factory:
         manager.start_ids([x])
         assert factory.call_args.args[0][0]["batch_info"]["id"]==x
         assert db.task_batch_dao.get_by_id(y)["execute_status"]==0
@@ -290,7 +290,7 @@ def test_start_failure_retries_original(setup):
     service,t,_,_=setup
     x=service.create(t,0,{})
     manager=TaskManager(Mock())
-    with patch("src.frame.task_manager.TaskBatchExecutor",side_effect=RuntimeError("失败")):
+    with patch("src.frame.task_batch_executor.TaskBatchExecutor",side_effect=RuntimeError("失败")):
         with pytest.raises(RuntimeError):
             manager.start_ids([x])
     assert db.task_batch_dao.get_by_id(x)["execute_status"]==0

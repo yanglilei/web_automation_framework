@@ -1,20 +1,30 @@
 # 第七阶段 发布验证及回退说明
 
-## 构建候选版本
+## 构建完整发布包和主程序更新
 
 在项目的 web_automation_framework Python 环境中执行：
 
 ```powershell
-python release_build.py --version 2.1.0
+python release_build.py --version 2.1.4 --bundle onefile
 ```
+
+`onefile` 和 `onedir` 默认都交付完整运行目录，包含 EXE、`Chrome/`、`conf/`、`data/` 和图标。`onedir` 还包含冻结运行依赖目录 `_internal/`。业务插件和对应依赖按订阅单独交付。
+
+给已有单文件版安装的客户制作仅含 EXE 的更新包时，增加 `--update-only`。可用 `--exe-name "客户当前的文件名.exe"` 沿用原有文件名和快捷方式。单文件版默认文件名为 `小怪兽.exe`，应用内版本取 `--version`。客户现用版本需要激活校验时，构建也使用 `--activate`。
 
 也可以继续使用 builder.py 中的小怪兽构建入口。构建脚本在 tmp/release-builds 下生成独立工作区，不替换项目中的旧 .pyd 文件、常量文件或既有 dist 发布包。
 
-构建依次进行纯源码回归、五个受保护模块的 Cython 重编译、编译后回归、真实本地浏览器自检、PyInstaller 单文件构建和 EXE 自检。新版构建使用选定 Python 环境的 Library/bin 等 DLL 搜索路径，并将必要的 Conda DLL 随 EXE 打包。冻结程序自检使用仅包含 Windows 系统目录的 PATH。
+构建依次进行纯源码回归、五个受保护模块的 Cython 重编译、编译后回归、真实本地浏览器自检、PyInstaller 构建、归档检查和 EXE 自检。测试所需的课程插件样本位于独立测试目录。归档检查验证五个模块均为 `.pyd`，并检查源码和业务插件的排除规则。冻结程序自检使用仅包含 Windows 系统目录的 PATH。
 
-候选目录位于 dist，名称带有版本和时间戳。build-result.json 中 ok 为 true 才表示通过全部构建自检。候选目录包含 EXE、Chrome、组件及组件依赖、必要的非业务资源。初始 data 目录为空。生产数据库、用户密码、用户浏览器资料、历史配置文件和任务日志不会由构建脚本复制到候选目录。
+构建成功后，交付目录位于 `dist/小怪兽V<版本>-candidate-<时间戳>/`。终端会打印 `tmp/release-builds/<编号>/build-result.json` 的位置，`ok: true` 表示构建和完整自检通过。使用 `--skip-browser` 时，产物只留在内部工作目录。
 
-本次 2.1.0 候选验证通过后，开发目录中原有的五个 .pyd 已备份，再替换为与候选版一致的新编译文件。之后的常规构建仍在独立工作区完成。
+单文件版和目录版的构建报告 `build-result.json`、冻结自检报告 `frozen-smoke.json` 均存放于 `tmp/release-builds/<编号>/`。发布说明可在仓库的 `docs/` 查阅。
+
+## 首次部署与日常更新
+
+首次部署时，保留完整交付目录，再将客户已订阅的 `components/`、`components_deps/` 放在 EXE 同级。业务插件和对应依赖按订阅单独交付。Chrome、模型等基础资源升级时发对应资源更新。
+
+日常更新时，客户先退出原程序，将新 EXE 以原文件名替换到安装目录，再用原快捷方式启动。同级 `data/`、`conf/`、`Chrome/` 和订阅目录继续由原安装使用。
 
 ## 配置库升级
 

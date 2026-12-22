@@ -4,8 +4,6 @@ import hashlib
 import json
 from pathlib import Path
 
-from openpyxl import load_workbook
-from openpyxl.utils.cell import coordinate_from_string, column_index_from_string, get_column_letter
 from src.frame.common.exceptions import BusinessException
 
 
@@ -26,6 +24,8 @@ def recognized_header(worksheet):
 
 
 def inspect_file(path):
+    from openpyxl import load_workbook
+
     try:
         book = load_workbook(path, read_only=True, data_only=True)
         try:
@@ -38,6 +38,9 @@ def inspect_file(path):
 
 
 def detect_columns(path, sheet, *, report_header=False):
+    from openpyxl import load_workbook
+    from openpyxl.utils.cell import get_column_letter
+
     book = load_workbook(path, read_only=True, data_only=True)
     try:
         ws = book[sheet]
@@ -86,6 +89,9 @@ def parse_text(text):
 
 
 def review_excel(info):
+    from openpyxl import load_workbook
+    from openpyxl.utils.cell import coordinate_from_string, column_index_from_string
+
     # 与执行器读取的实际值一致，并拒绝可能被 Excel 重算的凭据公式。
     book = load_workbook(info["workbook_addr"], read_only=True, data_only=False)
     try:

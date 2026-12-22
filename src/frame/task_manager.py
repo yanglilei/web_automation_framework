@@ -1,13 +1,15 @@
 # 后台任务管理器（负责任务执行，通过信号与UI通信）
 from concurrent.futures import wait
 from threading import RLock
-from typing import Dict, List
+from typing import Dict, List, TYPE_CHECKING
 
 from PyQt5.QtCore import QObject, pyqtSignal
 
 from src.frame.common.exceptions import BusinessException
 from src.frame.dao.db_manager import db
-from src.frame.task_batch_executor import TaskBatchExecutor
+
+if TYPE_CHECKING:
+    from src.frame.task_batch_executor import TaskBatchExecutor
 
 
 class TaskManager(QObject):
@@ -129,6 +131,8 @@ class TaskManager(QObject):
         """
         if task_batches and all(batch.get("id") is not None for batch in task_batches):
             return self.start_ids([batch["id"] for batch in task_batches])
+        from src.frame.task_batch_executor import TaskBatchExecutor
+
         executor = TaskBatchExecutor(self.load_config(task_batches), self.logger)
         executor.one_task_batch_finished.connect(self.on_one_task_batch_finished)
         executor.finished.connect(self._on_executor_finished)
@@ -156,6 +160,8 @@ class TaskManager(QObject):
         ids = list(dict.fromkeys(batch_ids))
         if not ids:
             raise BusinessException("请选择批次")
+        from src.frame.task_batch_executor import TaskBatchExecutor
+
         configs = []
         with self._registry_lock:
             with self.db.task_batch_dao.get_db_connection(write=True) as conn:
@@ -217,6 +223,8 @@ class TaskManager(QObject):
 
         if not requests:
             return "所选批次当前没有待释放的资源。"
+        from src.frame.task_batch_executor import TaskBatchExecutor
+
         done, _ = wait(requests.values(), timeout=TaskBatchExecutor.CLOSE_TIMEOUT + 5)
         errors = []
         for number, result in requests.items():

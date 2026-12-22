@@ -10,6 +10,63 @@ from src.frame.services import snapshot_service, user_import_service
 from src.frame.services.batch_service import BatchService
 
 
+def test_main_window_loads_config_tabs_and_running_center_on_demand(batch_model, monkeypatch):
+    from types import SimpleNamespace
+
+    from PyQt5.QtWidgets import QApplication
+
+    from src.frame.dao.async_db_task_scheduler import AsyncTaskScheduler
+    from src.frame.services import execution_service
+    from src.ui.config_center.ui_config_center import ConfigCenterWidget
+    from src.ui.running_center.ui_task_batch import UITaskBatch
+    from src.ui.ui_main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    if not isinstance(app, QApplication):
+        pytest.skip("需要 QApplication")
+
+    service, template, _ = batch_model
+    batch_id = service.create(template, 0, {})
+    with patch.object(AsyncTaskScheduler(), 'submit_task'), \
+            patch.object(UITaskBatch, 'show_batch') as show_batch:
+        window = MainWindow(is_need_activate=False)
+        try:
+            config = window.config_center_page.findChild(ConfigCenterWidget)
+            assert config.tab_widget.currentWidget() is config.tab_quick_create
+            assert all(config.tab_widget.widget(index).layout() is None for index in range(1, 5))
+            assert window.running_center_page is None
+
+            with monkeypatch.context() as context:
+                context.setattr(execution_service, '_manager', SimpleNamespace(is_running=True))
+                window.refresh_running_status()
+                assert window.running_label.text() == '状态：运行中'
+                assert window.running_center_page is None
+
+            for index in range(1, 5):
+                config.tab_widget.setCurrentIndex(index)
+                assert config.tab_widget.currentWidget().layout().count() == 1
+            config.tab_widget.setCurrentIndex(1)
+            assert config.tab_widget.currentWidget().layout().itemAt(0).widget() is config.tab_create_task
+
+            with monkeypatch.context() as context:
+                # 首次进入运行中心时，即使下一次激活定时刷新尚未到达，按钮也应反映现有状态。
+                context.setattr(window.activation_manager, 'is_need_verify', True)
+                context.setattr(window.activation_manager, 'activate_status', None)
+                config.tab_quick_create.batch_open_requested.emit(batch_id)
+                running = window.running_center_page
+                assert window.stacked_widget.currentWidget() is running
+                execute = running.running_center_widget.tab_execute_task
+                assert not execute.full_automation_task_page.btn_start.isEnabled()
+                assert not execute.semi_automation_task_page.btn_startup.isEnabled()
+                assert not execute.scheduled_task_page.btn_start.isEnabled()
+                assert show_batch.call_args.args[0] == batch_id
+            window.nav_list.setCurrentRow(0)
+            window.nav_list.setCurrentRow(1)
+            assert window.stacked_widget.currentWidget() is running
+        finally:
+            window.close()
+
+
 @pytest.fixture
 def batch_model(tmp_path, monkeypatch):
     monkeypatch.setattr(base_db, "DB_FILE_PATH", str(tmp_path / "batch-edit.db"))

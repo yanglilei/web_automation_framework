@@ -3,7 +3,7 @@ import os.path
 import re
 from abc import abstractmethod
 from datetime import datetime
-from typing import List, Union
+from typing import List, TYPE_CHECKING, Union
 
 from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtCore import pyqtSignal
@@ -17,12 +17,12 @@ from src.frame.common.constants import Constants, ActivateStatus
 from src.frame.common.exceptions import ParamError
 from src.frame.common.qt_log_redirector import qt_logger
 from src.frame.common.sys_config import SysConfig
-from src.frame.common.threads.activate import ActivateThread
-from src.frame.common.user_manager import UserInfoLocation
 from src.frame.dao.db_manager import db
-from src.frame.task_manager import TaskManager
-from src.utils.crypto_utils import Md5Utils, MACUtils
 from src.utils.sys_path_utils import SysPathUtils
+
+if TYPE_CHECKING:
+    from src.frame.common.user_manager import UserInfoLocation
+    from src.frame.task_manager import TaskManager
 
 
 @dataclasses.dataclass
@@ -117,6 +117,8 @@ class BaseUI(QWidget):
         return tab_widget
 
     def _init_activate_ui(self):
+        from src.utils.crypto_utils import Md5Utils, MACUtils
+
         #### mac ui ####
         self.ly_activate = QVBoxLayout()
         self.ly_mac_btns = QHBoxLayout()
@@ -219,6 +221,8 @@ class BaseUI(QWidget):
             self.timer.start(1000)
 
     def activate(self, activation_key):
+        from src.frame.common.threads.activate import ActivateThread
+
         activate_thread = ActivateThread(self, self.get_app_name(), self.get_mac_id(), self.activate_status,
                                          activation_key,
                                          self.expired_time)
@@ -226,6 +230,8 @@ class BaseUI(QWidget):
         activate_thread.start()
 
     def startup_verify(self):
+        from src.frame.common.threads.activate import ActivateThread
+
         activate_thread = ActivateThread(self, self.get_app_name(), self.get_mac_id(), action=1)
         activate_thread.startup_verify_signal.connect(self._startup_verify_callback)
         activate_thread.start()
@@ -720,6 +726,8 @@ class CoreBusinessWidget(QWidget):
             username_end_cell = self.username_end_pos_line_edit.text()
             password_start_cell = self.password_start_pos_line_edit.text()
             password_end_cell = self.password_end_pos_line_edit.text()
+            from src.frame.common.user_manager import UserInfoLocation
+
             user_info_location = UserInfoLocation(xlsx_path, sheet_name, username_start_cell, username_end_cell,
                                                   password_start_cell, password_end_cell)
             # self.busi_handler.xlsx_path = xlsx_path
@@ -735,7 +743,7 @@ class CoreBusinessWidget(QWidget):
             task.start_task()
 
     @abstractmethod
-    def get_task_obj(self, user_info_location: UserInfoLocation) -> TaskManager:
+    def get_task_obj(self, user_info_location: 'UserInfoLocation') -> 'TaskManager':
         pass
 
     def enabled_widget(self, status):

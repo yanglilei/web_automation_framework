@@ -10,8 +10,6 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Dict, List, Tuple, Any, Optional, Callable
 
-import numpy as np
-import pandas as pd
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QIntValidator, QFontMetrics, QColor
 from PyQt5.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
@@ -19,7 +17,6 @@ from PyQt5.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QL
                              QMessageBox, QCalendarWidget,
                              QProgressDialog, QMenu, QCheckBox, QHeaderView, QDialog, QFormLayout, QFileDialog,
                              QListWidget, QListWidgetItem, QTextEdit)
-from openpyxl.reader.excel import load_workbook
 
 from src.frame.common.constants import Constants
 from src.frame.common.exceptions import BusinessException
@@ -193,6 +190,8 @@ class ExportWorker(QThread):
 
     def run(self):
         try:
+            import pandas as pd
+
             # 转换数据并筛选字段
             df = pd.DataFrame(self.data)
             df = df[self.columns.keys()]
@@ -308,6 +307,8 @@ class BaseAsyncImportWorker(QThread):
     def run(self):
         wb = None
         try:
+            from openpyxl.reader.excel import load_workbook
+
             # 初始化Excel读取
             wb = load_workbook(
                 filename=self.file_path,
@@ -695,6 +696,9 @@ class BaseTableWidget(QWidget):
         SysConfig.save_value(Constants.ConfigFileKey.LATEST_DATA_FILE_DIR_NAME, os.path.dirname(path))
 
         try:
+            import numpy as np
+            import pandas as pd
+
             df = pd.read_excel(file_path, engine='openpyxl')
             # 1. 处理NaN值
             df = df.replace({np.nan: None})  # 将NaN统一转为Python的None

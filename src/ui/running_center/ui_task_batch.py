@@ -14,7 +14,7 @@ from src.frame.common import constants
 from src.frame.base.ui.base_table_widget import BaseTableWidget, EditableField, TableHeader, QueryField
 from src.frame.dao.db_manager import db
 from src.ui.running_center.ui_batch_config import BatchConfigDialog
-from src.ui.widgets.desktop_style import ACCENT, CONTROLS, MUTED, SELECTED, WARNING, desktop_theme, set_tone, use_theme
+from src.ui.widgets.desktop_style import CONTROLS, SELECTED, desktop_theme, set_tone, use_theme
 
 
 class UITaskBatch(BaseTableWidget):
@@ -27,7 +27,6 @@ class UITaskBatch(BaseTableWidget):
         self.task_batch_dao = db.task_batch_dao
         self.project_dao = db.project_dao
         self.task_tmpl_dao = db.task_tmpl_dao
-        # self.execute_status_mapping = {0: "<span style='color: green;font-weight:bold'>待运行</span>", 1: "<span style='color: #3B82F6;font-weight:bold'>运行中</span>", 2: "<span style='color: black;font-weight:bold'>已结束</span>", 3: "<span style='color: #F97316;font-weight:bold'>已取消</span>"}
         self.execute_status_mapping = {0: "待运行", 1: "已提交/运行中", 2: "已结束", 3: "已取消"}
         self.business_type_mapping = {"learning": "学习", "exam": "考试", "login": "登录", "score": "查询成绩",
                                       "choose_course": "选课", "upload": "上传作业", "download": "下载证书",
@@ -401,7 +400,8 @@ class UITaskBatch(BaseTableWidget):
         pass
 
     def get_field_mapping(self) -> Dict:
-        colors = {0: MUTED, 1: desktop_theme().color(ACCENT), 2: MUTED, 3: WARNING}
+        running_color = '#00748b' if desktop_theme().name == 'cyan' else '#005ee5'
+        colors = {0: '#7c2ac7', 1: running_color, 2: '#067a38', 3: '#cc2044'}
         execute_status_mapping = {
             status: f"<span style='color: {colors[status]}; font-weight: 600'>{label}</span>"
             for status, label in self.execute_status_mapping.items()
@@ -497,12 +497,12 @@ class UITaskBatch(BaseTableWidget):
 
     def _recolor_rows(self):
         status_column = next(i for i, header in enumerate(self._table_headers) if header.field_name == "execute_status")
-        running = self.get_field_mapping()["execute_status"][1]
+        status_text = self.get_field_mapping()["execute_status"]
         for row, record in enumerate(self.current_page_records):
-            if record.get("execute_status") == 1:
-                label = self.table.cellWidget(row, status_column)
-                if label is not None:
-                    label.setText(running)
+            text = status_text.get(record.get("execute_status"))
+            label = self.table.cellWidget(row, status_column)
+            if text is not None and label is not None:
+                label.setText(text)
         if self._located_batch_id is not None and self.current_page_records:
             self._highlight_located_row()
 
